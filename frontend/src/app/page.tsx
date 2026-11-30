@@ -9,21 +9,29 @@ import {
   fetchConversations,
   fetchHealth,
   fetchMe,
+  fetchPlugins,
+  fetchSkills,
   logoutUser,
+  reloadSkills,
   removeBookmark,
   saveBookmark,
   streamClinicalChat,
+  togglePlugin,
+  toggleSkill,
 } from "@/lib/api";
 import type {
   ActiveModule,
+  AgentTraceItem,
   ChatMessage,
   ConversationSummary,
   EnrichedBookmark,
   HealthStatus,
+  PluginInfo,
   PubMedArticle,
   RetrievedHit,
   ScoreBreakdown,
   SearchFilters,
+  SkillInfo,
   UserRecord,
 } from "@/lib/types";
 import { Sidebar } from "@/components/Sidebar";
@@ -51,6 +59,8 @@ export default function MedCoreWorkbenchPage() {
   const [isStreaming, setIsStreaming] = useState(false);
 
   const [bookmarks, setBookmarks] = useState<EnrichedBookmark[]>([]);
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [drawerArticle, setDrawerArticle] = useState<PubMedArticle | null>(null);
   const [drawerScore, setDrawerScore] = useState<ScoreBreakdown | null>(null);
   const [drawerCitationId, setDrawerCitationId] = useState<number | null>(null);
@@ -62,16 +72,20 @@ export default function MedCoreWorkbenchPage() {
 
   const refreshGlobalState = useCallback(async () => {
     try {
-      const [me, h, convs, bms] = await Promise.all([
+      const [me, h, convs, bms, plgs, sks] = await Promise.all([
         fetchMe(),
         fetchHealth(),
         fetchConversations(),
         fetchBookmarks(),
+        fetchPlugins().catch(() => []),
+        fetchSkills().catch(() => []),
       ]);
       setUser(me);
       setHealth(h);
       setConversations(convs);
       setBookmarks(bms);
+      setPlugins(plgs);
+      setSkills(sks);
     } catch {
       // Backend might still be starting up
     }
@@ -168,13 +182,87 @@ export default function MedCoreWorkbenchPage() {
             )
           );
         },
-        onToolCall: (toolCall) => {
+        onThinking: (data) => {
+          const item: AgentTraceItem = {
+            id: `think-${data.step}-${Date.now()}`,
+            kind: "thinking",
+            title: "上下文推理",
+            detail: data.message,
+            status: "ok",
+          };
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === tempAssistantId ? { ...m, trace: [...(m.trace || []), item] } : m
+            )
+          );
+        },
+        onSkillLoaded: (skill) => {
+          const item: AgentTraceItem = {
+            id: `skill-${skill.skill_id}`,
+            kind: "skill",
+            title: `已加载 Skill：${skill.name}`,
+            detail: skill.description,
+            status: "ok",
+          };
           setMessages((prev) =>
             prev.map((m) =>
               m.id === tempAssistantId
-                ? { ...m, toolCalls: [...(m.toolCalls || []), toolCall] }
+                ? {
+                    ...m,
+                    loadedSkills: [...(m.loadedSkills || []), skill],
+                    trace: [...(m.trace || []), item],
+                  }
                 : m
             )
+          );
+        },
+        onToolCall: (toolCall) => {
+          const item: AgentTraceItem = {
+            id: `tool-${toolCall.tool}`,
+            kind: "tool",
+            title: toolCall.tool,
+            detail: toolCall.summary,
+            status: toolCall.status === "running" ? "running" : toolCall.status === "error" ? "error" : "ok",
+            duration_ms: toolCall.duration_ms,
+          };
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== tempAssistantId) return m;
+              const existingTrace = m.trace || [];
+              const idx = existingTrace.findIndex((t) => t.id === item.id);
+              const nextTrace =
+                idx >= 0
+                  ? existingTrace.map((t, i) => (i === idx ? item : t))
+                  : [...existingTrace, item];
+              return {
+                ...m,
+                toolCalls: [...(m.toolCalls || []), toolCall],
+                trace: nextTrace,
+              };
+            })
+          );
+        },
+        onToolResult: (toolResult) => {
+          const itemId = `tool-${toolResult.tool}`;
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== tempAssistantId) return m;
+              const existingTrace = m.trace || [];
+              const idx = existingTrace.findIndex((t) => t.id === itemId);
+              const updated: AgentTraceItem = {
+                id: itemId,
+                kind: "tool",
+                title: toolResult.tool,
+                detail: toolResult.summary,
+                status: toolResult.status === "error" ? "error" : "ok",
+                duration_ms: toolResult.duration_ms,
+              };
+              const nextTrace =
+                idx >= 0
+                  ? existingTrace.map((t, i) => (i === idx ? updated : t))
+                  : [...existingTrace, updated];
+              return { ...m, trace: nextTrace };
+            })
           );
         },
         onPlan: (plan) => {
@@ -268,6 +356,21 @@ export default function MedCoreWorkbenchPage() {
     void refreshGlobalState();
   };
 
+  const handleTogglePlugin = async (pluginId: string, enabled: boolean) => {
+    const updated = await togglePlugin(pluginId, enabled);
+    setPlugins((prev) => prev.map((p) => (p.id === pluginId ? updated : p)));
+  };
+
+  const handleToggleSkill = async (skillId: string, enabled: boolean) => {
+    const updated = await toggleSkill(skillId, enabled);
+    setSkills((prev) => prev.map((s) => (s.id === skillId ? updated : s)));
+  };
+
+  const handleReloadSkills = async () => {
+    const reloaded = await reloadSkills();
+    setSkills(reloaded);
+  };
+
   const handleLogout = async () => {
     await logoutUser();
     setUser(null);
@@ -303,6 +406,11 @@ export default function MedCoreWorkbenchPage() {
           messages={messages}
           activeConversationId={activeConversationId}
           isStreaming={isStreaming}
+          plugins={plugins}
+          skills={skills}
+          onTogglePlugin={(id, enabled) => void handleTogglePlugin(id, enabled)}
+          onToggleSkill={(id, enabled) => void handleToggleSkill(id, enabled)}
+          onReloadSkills={() => void handleReloadSkills()}
           onSend={handleSendQuery}
           onSelectCitation={handleOpenCitation}
           onOpenLibrary={() => {

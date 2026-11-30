@@ -12,6 +12,8 @@ async def test_ebm_ranking_and_retraction_filter(tmp_path: Path) -> None:
     settings = Settings(
         storage_backend="sqlite",
         sqlite_path=tmp_path / "test_medcore.db",
+        llm_base_url="",
+        llm_api_key="",
     )
     svc = create_retrieval_service(settings)
 
@@ -69,6 +71,8 @@ async def test_chinese_year_and_evidence_filter_extraction(tmp_path: Path) -> No
     settings = Settings(
         storage_backend="sqlite",
         sqlite_path=tmp_path / "test_filters.db",
+        llm_base_url="",
+        llm_api_key="",
     )
     svc = create_retrieval_service(settings)
     await svc.ingest_articles(
@@ -129,6 +133,8 @@ async def test_humans_only_and_strict_and_precision(tmp_path: Path) -> None:
     settings = Settings(
         storage_backend="sqlite",
         sqlite_path=tmp_path / "test_precision.db",
+        llm_base_url="",
+        llm_api_key="",
     )
     svc = create_retrieval_service(settings)
     await svc.ingest_articles(

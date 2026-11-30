@@ -120,7 +120,56 @@ export interface AgentContextMeta {
 
 export interface AgentToolCall {
   tool: string;
+  plugin_id?: string;
+  status?: "running" | "ok" | "error" | "skipped" | string;
   summary: string;
+  duration_ms?: number;
+}
+
+export interface AgentLoadedSkill {
+  skill_id: string;
+  name: string;
+  description?: string;
+  tags?: string[];
+}
+
+export interface AgentTraceItem {
+  id: string;
+  kind: "thinking" | "skill" | "tool";
+  title: string;
+  detail?: string;
+  status: "running" | "ok" | "error";
+  duration_ms?: number;
+}
+
+export interface PluginToolSpec {
+  name: string;
+  plugin_id: string;
+  title: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  category: string;
+  source: string;
+  enabled: boolean;
+  tools: PluginToolSpec[];
+}
+
+export interface SkillInfo {
+  id: string;
+  name: string;
+  description: string;
+  triggers: string[];
+  tags: string[];
+  source: string;
+  enabled: boolean;
+  path: string;
 }
 
 export interface ChatMessage {
@@ -137,6 +186,8 @@ export interface ChatMessage {
   statusMessage?: string;
   contextMeta?: AgentContextMeta | null;
   toolCalls?: AgentToolCall[];
+  loadedSkills?: AgentLoadedSkill[];
+  trace?: AgentTraceItem[];
 }
 
 export interface ConversationDetail {
@@ -168,6 +219,8 @@ export interface HealthStatus {
   llm_planner_enabled: boolean;
   vector_enabled: boolean;
   rerank_enabled: boolean;
+  plugin_count?: number;
+  skill_count?: number;
 }
 
 export type ActiveModule = "qa" | "library" | "epub" | "bookmarks" | "memory";

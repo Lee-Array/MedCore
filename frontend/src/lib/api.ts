@@ -1,5 +1,6 @@
 import type {
   AgentContextMeta,
+  AgentLoadedSkill,
   AgentToolCall,
   CitationVerification,
   ConversationDetail,
@@ -7,10 +8,12 @@ import type {
   EnrichedBookmark,
   HealthStatus,
   MemoryRecord,
+  PluginInfo,
   PubMedArticle,
   RetrievedHit,
   SearchFilters,
   SearchQueryPlan,
+  SkillInfo,
   UserAdminSummary,
   UserRecord,
 } from "./types";
@@ -150,6 +153,34 @@ export async function fetchHealth(): Promise<HealthStatus> {
   return jsonFetch<HealthStatus>("/health");
 }
 
+// --- Agent Harness: Plugins & Skills ---
+
+export async function fetchPlugins(): Promise<PluginInfo[]> {
+  return jsonFetch<PluginInfo[]>("/v1/plugins");
+}
+
+export async function togglePlugin(pluginId: string, enabled: boolean): Promise<PluginInfo> {
+  return jsonFetch<PluginInfo>(`/v1/plugins/${pluginId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function fetchSkills(): Promise<SkillInfo[]> {
+  return jsonFetch<SkillInfo[]>("/v1/skills");
+}
+
+export async function toggleSkill(skillId: string, enabled: boolean): Promise<SkillInfo> {
+  return jsonFetch<SkillInfo>(`/v1/skills/${skillId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function reloadSkills(): Promise<SkillInfo[]> {
+  return jsonFetch<SkillInfo[]>("/v1/skills/reload", { method: "POST" });
+}
+
 export async function fetchConversations(): Promise<ConversationSummary[]> {
   return jsonFetch<ConversationSummary[]>("/v1/conversations");
 }
@@ -247,7 +278,10 @@ export interface ChatStreamHandlers {
   onConversation?: (data: { conversation_id: string; title: string }) => void;
   onStatus?: (data: { stage: string; message: string }) => void;
   onContext?: (data: AgentContextMeta) => void;
+  onThinking?: (data: { step: string; message: string }) => void;
+  onSkillLoaded?: (data: AgentLoadedSkill) => void;
   onToolCall?: (data: AgentToolCall) => void;
+  onToolResult?: (data: AgentToolCall) => void;
   onPlan?: (plan: SearchQueryPlan) => void;
   onCitations?: (data: {
     hits: RetrievedHit[];
@@ -267,6 +301,8 @@ export async function streamClinicalChat(
     top_k?: number;
     filters?: SearchFilters;
     live_backfill?: boolean;
+    enabled_plugins?: string[];
+    enabled_skills?: string[];
   },
   handlers: ChatStreamHandlers,
   signal?: AbortSignal
@@ -307,7 +343,10 @@ export async function streamClinicalChat(
           if (currentEvent === "conversation") handlers.onConversation?.(parsed);
           else if (currentEvent === "status") handlers.onStatus?.(parsed);
           else if (currentEvent === "context") handlers.onContext?.(parsed);
+          else if (currentEvent === "thinking") handlers.onThinking?.(parsed);
+          else if (currentEvent === "skill_loaded") handlers.onSkillLoaded?.(parsed);
           else if (currentEvent === "tool_call") handlers.onToolCall?.(parsed);
+          else if (currentEvent === "tool_result") handlers.onToolResult?.(parsed);
           else if (currentEvent === "plan") handlers.onPlan?.(parsed);
           else if (currentEvent === "citations") handlers.onCitations?.(parsed);
           else if (currentEvent === "delta") handlers.onDelta?.(parsed.text || "");

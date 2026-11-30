@@ -16,6 +16,7 @@ from medcore.db.workspace_store import (
     UserRecord,
     WorkspaceStore,
 )
+from medcore.harness.types import PluginInfo
 from medcore.retrieval.service import create_retrieval_service
 from medcore.schemas.pubmed import (
     CitationCheckResult,
@@ -96,6 +97,12 @@ class ChatStreamRequest(BaseModel):
     top_k: int = Field(default=8, ge=1, le=20)
     filters: SearchFilters | None = None
     live_backfill: bool = True
+    enabled_plugins: list[str] | None = None
+    enabled_skills: list[str] | None = None
+
+
+class ToggleEnabledRequest(BaseModel):
+    enabled: bool
 
 
 class ArticleListResponse(BaseModel):
@@ -160,6 +167,9 @@ def create_app() -> FastAPI:
     application.state.retrieval = service
     application.state.workspace = workspace
     application.state.qa_agent = qa_agent
+    application.state.harness = qa_agent.harness
+    application.state.plugins = qa_agent.plugins
+    application.state.skills = qa_agent.skills
 
     def get_optional_user(authorization: str | None = Header(default=None)) -> UserRecord | None:
         token = _extract_bearer(authorization)
@@ -196,6 +206,8 @@ def create_app() -> FastAPI:
             "llm_planner_enabled": service.settings.has_llm,
             "vector_enabled": service.settings.has_embedding,
             "rerank_enabled": service.settings.has_rerank,
+            "plugin_count": len(qa_agent.plugins.list_plugins()),
+            "skill_count": len(qa_agent.skills.list_skills()),
         }
 
     # =========================================================================
@@ -333,6 +345,36 @@ def create_app() -> FastAPI:
         )
 
     # =========================================================================
+    # Agent Harness: Plugins & Clinical Skills Management
+    # =========================================================================
+
+    @application.get("/v1/plugins", response_model=list[PluginInfo])
+    async def list_plugins() -> list[PluginInfo]:
+        return qa_agent.plugins.list_plugins()
+
+    @application.patch("/v1/plugins/{plugin_id}", response_model=PluginInfo)
+    async def toggle_plugin(plugin_id: str, req: ToggleEnabledRequest) -> PluginInfo:
+        updated = qa_agent.plugins.set_plugin_enabled(plugin_id, req.enabled)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="插件不存在")
+        return updated
+
+    @application.get("/v1/skills")
+    async def list_skills() -> list[dict[str, object]]:
+        return [s.to_public_dict() for s in qa_agent.skills.list_skills()]
+
+    @application.patch("/v1/skills/{skill_id}")
+    async def toggle_skill(skill_id: str, req: ToggleEnabledRequest) -> dict[str, object]:
+        updated = qa_agent.skills.set_skill_enabled(skill_id, req.enabled)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Skill 不存在")
+        return updated.to_public_dict()
+
+    @application.post("/v1/skills/reload")
+    async def reload_skills() -> list[dict[str, object]]:
+        return [s.to_public_dict() for s in qa_agent.skills.reload()]
+
+    # =========================================================================
     # Multi-Turn, Memory-Aware SSE Clinical QA & User-Isolated Conversations
     # =========================================================================
 
@@ -350,6 +392,8 @@ def create_app() -> FastAPI:
                 top_k=req.top_k,
                 filters=req.filters,
                 live_backfill=req.live_backfill,
+                enabled_plugins=req.enabled_plugins,
+                enabled_skills=req.enabled_skills,
             ),
             media_type="text/event-stream",
             headers={

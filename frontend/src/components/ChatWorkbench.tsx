@@ -3,24 +3,30 @@
 import { useState, useRef, useEffect } from "react";
 import {
   ArrowUp,
+  BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
+  Cpu,
   Download,
   FileDown,
   Globe,
   Loader2,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Wrench,
 } from "lucide-react";
 import type {
   ChatMessage,
   EvidenceLevel,
+  PluginInfo,
   RetrievedHit,
   SearchFilters,
+  SkillInfo,
 } from "@/lib/types";
 import { downloadRis, getConversationMarkdownUrl } from "@/lib/api";
 import { MarkdownWithCitations } from "./MarkdownWithCitations";
@@ -95,6 +101,11 @@ interface ChatWorkbenchProps {
   messages: ChatMessage[];
   activeConversationId: string | null;
   isStreaming: boolean;
+  plugins?: PluginInfo[];
+  skills?: SkillInfo[];
+  onTogglePlugin?: (pluginId: string, enabled: boolean) => void;
+  onToggleSkill?: (skillId: string, enabled: boolean) => void;
+  onReloadSkills?: () => void;
   onSend: (query: string, options: { liveBackfill: boolean; filters: SearchFilters }) => void;
   onSelectCitation: (hit: RetrievedHit) => void;
   onOpenLibrary: () => void;
@@ -104,6 +115,11 @@ export function ChatWorkbench({
   messages,
   activeConversationId,
   isStreaming,
+  plugins = [],
+  skills = [],
+  onTogglePlugin,
+  onToggleSkill,
+  onReloadSkills,
   onSend,
   onSelectCitation,
   onOpenLibrary,
@@ -115,8 +131,13 @@ export function ChatWorkbench({
   const [evidenceFilter, setEvidenceFilter] = useState<string>("all");
   const [yearGte, setYearGte] = useState<string>("");
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showHarnessPanel, setShowHarnessPanel] = useState(false);
   const [expandedPlans, setExpandedPlans] = useState<Record<string, boolean>>({});
+  const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const enabledPluginCount = plugins.filter((p) => p.enabled).length;
+  const enabledSkillCount = skills.filter((s) => s.enabled).length;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -193,6 +214,22 @@ export function ChatWorkbench({
             </select>
           </div>
 
+          <button
+            type="button"
+            onClick={() => setShowHarnessPanel((v) => !v)}
+            title="管理已启用的插件与临床 Skills"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-medium transition ${
+              showHarnessPanel
+                ? "border-scira-ink bg-scira-ink text-white dark:border-white dark:bg-white dark:text-scira-ink"
+                : "border-scira-border bg-scira-bg text-scira-ink hover:bg-scira-sidebar dark:border-scira-darkBorder dark:bg-white/[0.06] dark:text-stone-200"
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            <span>
+              插件 {enabledPluginCount}/{plugins.length} · Skills {enabledSkillCount}
+            </span>
+          </button>
+
           {showAdvanced && (
             <input
               type="number"
@@ -242,6 +279,86 @@ export function ChatWorkbench({
           </button>
         </div>
       </div>
+
+      {/* Collapsible Harness Plugins & Clinical Skills Manager */}
+      {showHarnessPanel && (
+        <div className="mt-3 grid grid-cols-1 gap-3 border-t border-scira-border/70 pt-3 text-xs dark:border-scira-darkBorder sm:grid-cols-2">
+          <div>
+            <div className="mb-1.5 flex items-center justify-between font-medium text-scira-ink dark:text-stone-200">
+              <span className="flex items-center gap-1">
+                <Wrench className="h-3.5 w-3.5 text-scira-muted" />
+                工具插件 ({enabledPluginCount}/{plugins.length})
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {plugins.map((p) => (
+                <label
+                  key={p.id}
+                  className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-scira-border/70 bg-scira-bg px-2.5 py-2 dark:border-scira-darkBorder dark:bg-scira-darkBg"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-scira-ink dark:text-white">{p.name}</div>
+                    <div className="truncate text-[11px] text-scira-muted dark:text-stone-400">
+                      {p.description}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={p.enabled}
+                    onChange={(e) => onTogglePlugin?.(p.id, e.target.checked)}
+                    className="mt-0.5 accent-scira-espresso"
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <div className="mb-1.5 flex items-center justify-between font-medium text-scira-ink dark:text-stone-200">
+              <span className="flex items-center gap-1">
+                <BookOpen className="h-3.5 w-3.5 text-scira-muted" />
+                临床 Skills ({enabledSkillCount}/{skills.length})
+              </span>
+              {onReloadSkills && (
+                <button
+                  type="button"
+                  onClick={onReloadSkills}
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] text-scira-muted transition hover:bg-scira-sidebar hover:text-scira-ink dark:text-stone-400"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  热重载
+                </button>
+              )}
+            </div>
+            <div className="space-y-1.5">
+              {skills.map((s) => (
+                <label
+                  key={s.id}
+                  className="flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-scira-border/70 bg-scira-bg px-2.5 py-2 dark:border-scira-darkBorder dark:bg-scira-darkBg"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-medium text-scira-ink dark:text-white">
+                      <span>{s.name}</span>
+                      <span className="rounded bg-scira-sidebar px-1 py-0.5 font-mono text-[10px] text-scira-muted dark:bg-white/10">
+                        @{s.id}
+                      </span>
+                    </div>
+                    <div className="truncate text-[11px] text-scira-muted dark:text-stone-400">
+                      {s.description}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={s.enabled}
+                    onChange={(e) => onToggleSkill?.(s.id, e.target.checked)}
+                    className="mt-0.5 accent-scira-espresso"
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 
@@ -389,9 +506,78 @@ export function ChatWorkbench({
                     })}
                   </div>
 
+                  {/* Grok-Style Collapsible Agent Execution Trace */}
+                  {msg.trace && msg.trace.length > 0 && (() => {
+                    const traceOpen = expandedTraces[msg.id] ?? Boolean(msg.isStreaming);
+                    return (
+                      <div className="mb-3 rounded-xl border border-scira-border/80 bg-scira-bg/80 dark:border-scira-darkBorder dark:bg-scira-darkBg">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedTraces((prev) => ({ ...prev, [msg.id]: !traceOpen }))
+                          }
+                          className="flex w-full items-center justify-between px-3.5 py-2 text-xs text-scira-muted dark:text-stone-300"
+                        >
+                          <span className="flex items-center gap-1.5 font-medium text-scira-ink dark:text-stone-200">
+                            {traceOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                            {msg.isStreaming ? (
+                              <Loader2 className="h-3 w-3 animate-spin text-scira-amberText" />
+                            ) : (
+                              <Cpu className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                            )}
+                            <span>
+                              {msg.isStreaming
+                                ? msg.statusMessage || "Agent Harness 正在编排工具与循证核验..."
+                                : `Agent 执行轨迹（${msg.trace.length} 步）`}
+                            </span>
+                          </span>
+                          {msg.loadedSkills && msg.loadedSkills.length > 0 && (
+                            <span className="rounded-full bg-scira-amberBg px-2 py-0.5 text-[10px] font-medium text-scira-amberText dark:bg-amber-500/20 dark:text-amber-300">
+                              Skill: {msg.loadedSkills.map((s) => s.name).join(" · ")}
+                            </span>
+                          )}
+                        </button>
+                        {traceOpen && (
+                          <div className="space-y-1.5 border-t border-scira-border/70 px-3.5 py-2.5 text-[11px] dark:border-scira-darkBorder">
+                            {msg.trace.map((item) => (
+                              <div key={item.id} className="flex items-start justify-between gap-2">
+                                <div className="flex items-start gap-2 text-scira-ink dark:text-stone-200">
+                                  {item.status === "running" ? (
+                                    <Loader2 className="mt-0.5 h-3 w-3 shrink-0 animate-spin text-scira-amberText" />
+                                  ) : item.kind === "skill" ? (
+                                    <BookOpen className="mt-0.5 h-3 w-3 shrink-0 text-scira-amberText" />
+                                  ) : (
+                                    <Check className="mt-0.5 h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                  )}
+                                  <div>
+                                    <span className="font-medium">{item.title}</span>
+                                    {item.detail && (
+                                      <span className="ml-1.5 text-scira-muted dark:text-stone-400">
+                                        {item.detail}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                {typeof item.duration_ms === "number" && item.duration_ms > 0 && (
+                                  <span className="shrink-0 font-mono text-[10px] text-scira-muted">
+                                    {item.duration_ms}ms
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {/* Multi-turn Context & Clinical Tool Badges */}
                   {(msg.contextMeta?.was_rewritten ||
-                    (msg.toolCalls && msg.toolCalls.length > 0)) && (
+                    (!msg.trace?.length && msg.toolCalls && msg.toolCalls.length > 0)) && (
                     <div className="mb-3 flex flex-wrap gap-1.5 text-[11px]">
                       {msg.contextMeta?.was_rewritten && (
                         <span className="rounded-full bg-scira-sidebar px-2.5 py-0.5 text-scira-muted dark:bg-white/[0.07] dark:text-stone-300">
