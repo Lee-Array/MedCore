@@ -28,7 +28,12 @@ import type {
   SearchFilters,
   SkillInfo,
 } from "@/lib/types";
-import { downloadRis, getConversationMarkdownUrl } from "@/lib/api";
+import {
+  downloadRis,
+  getConversationDocxUrl,
+  getConversationMarkdownUrl,
+  getConversationPptxUrl,
+} from "@/lib/api";
 import { MarkdownWithCitations } from "./MarkdownWithCitations";
 import { EvidenceVisualPanel } from "./EvidenceVisualPanel";
 
@@ -385,15 +390,34 @@ export function ChatWorkbench({
 
         <div className="flex items-center gap-2">
           {activeConversationId ? (
-            <a
-              href={getConversationMarkdownUrl(activeConversationId)}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-full border border-scira-border bg-white px-3 py-1 text-xs font-medium text-scira-ink transition hover:bg-scira-sidebar dark:border-scira-darkBorder dark:bg-scira-darkCard dark:text-stone-200"
-            >
-              <FileDown className="h-3.5 w-3.5" />
-              导出报告
-            </a>
+            <div className="flex items-center gap-1.5">
+              <a
+                href={getConversationDocxUrl(activeConversationId)}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-full border border-scira-border bg-white px-2.5 py-1 text-[11px] font-medium text-scira-ink transition hover:bg-scira-sidebar dark:border-scira-darkBorder dark:bg-scira-darkCard dark:text-stone-200"
+              >
+                <FileDown className="h-3 w-3" />
+                Word
+              </a>
+              <a
+                href={getConversationPptxUrl(activeConversationId)}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-full border border-scira-border bg-white px-2.5 py-1 text-[11px] font-medium text-scira-ink transition hover:bg-scira-sidebar dark:border-scira-darkBorder dark:bg-scira-darkCard dark:text-stone-200"
+              >
+                <FileDown className="h-3 w-3" />
+                PPT
+              </a>
+              <a
+                href={getConversationMarkdownUrl(activeConversationId)}
+                target="_blank"
+                rel="noreferrer"
+                className="hidden items-center gap-1 rounded-full border border-scira-border bg-white px-2.5 py-1 text-[11px] font-medium text-scira-muted transition hover:text-scira-ink dark:border-scira-darkBorder dark:bg-scira-darkCard dark:text-stone-300 sm:inline-flex"
+              >
+                MD
+              </a>
+            </div>
           ) : (
             <button
               onClick={() => setShowAdvanced((v) => !v)}

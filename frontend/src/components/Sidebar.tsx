@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  BarChart3,
   BookOpen,
   Bookmark,
   Bot,
@@ -64,6 +65,7 @@ export function Sidebar({
     { id: "qa", label: "循证检索", icon: Sparkles },
     { id: "library", label: "多源文献库", icon: BookOpen, badge: health?.corpus_size },
     { id: "citations", label: "引文生成器", icon: Quote },
+    { id: "biostats", label: "统计与作图", icon: BarChart3 },
     { id: "epub", label: "期刊前沿 Epub", icon: Newspaper, badge: health?.epub_count },
     { id: "jobs", label: "定时任务", icon: Clock },
     { id: "knowledge", label: "知识库 & Bot", icon: Bot },

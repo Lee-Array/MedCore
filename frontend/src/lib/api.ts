@@ -383,6 +383,52 @@ export async function formatCitations(payload: {
   });
 }
 
+export async function fetchBiostatsSample(): Promise<{
+  name: string;
+  group_col: string;
+  csv_text: string;
+}> {
+  return jsonFetch("/v1/biostats/sample");
+}
+
+export async function analyzeBiostatsCsv(payload: {
+  csv_text: string;
+  group_col?: string | null;
+}): Promise<{
+  n_total: number;
+  columns: string[];
+  group_col: string;
+  groups: { name: string; n: number }[];
+  table1: {
+    variable: string;
+    kind: string;
+    overall: string;
+    group1: string;
+    group2: string;
+    p_value: number;
+    p_display: string;
+  }[];
+  forest_plot_svg: string;
+  summary_zh: string;
+}> {
+  return jsonFetch("/v1/biostats/analyze", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getConversationDocxUrl(conversationId: string): string {
+  const token = getStoredToken();
+  const q = token ? `?token=${encodeURIComponent(token)}` : "";
+  return `${API_BASE}/v1/conversations/${conversationId}/export/docx${q}`;
+}
+
+export function getConversationPptxUrl(conversationId: string): string {
+  const token = getStoredToken();
+  const q = token ? `?token=${encodeURIComponent(token)}` : "";
+  return `${API_BASE}/v1/conversations/${conversationId}/export/pptx${q}`;
+}
+
 export function getConversationMarkdownUrl(conversationId: string): string {
   const token = getStoredToken();
   const q = token ? `?token=${encodeURIComponent(token)}` : "";

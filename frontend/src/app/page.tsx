@@ -45,6 +45,7 @@ import { EvidenceDrawer } from "@/components/EvidenceDrawer";
 import { AuthModal } from "@/components/AuthModal";
 import { MemoryAndUsersView } from "@/components/MemoryAndUsersView";
 import { CitationGeneratorView } from "@/components/CitationGeneratorView";
+import { BiostatsLabView } from "@/components/BiostatsLabView";
 
 export default function MedCoreWorkbenchPage() {
   const [isDark, setIsDark] = useState(false);
@@ -438,6 +439,8 @@ export default function MedCoreWorkbenchPage() {
       )}
 
       {activeModule === "citations" && <CitationGeneratorView />}
+
+      {activeModule === "biostats" && <BiostatsLabView />}
 
       {activeModule === "epub" && (
         <EpubRadarView

@@ -288,6 +288,7 @@ export type ActiveModule =
   | "qa"
   | "library"
   | "citations"
+  | "biostats"
   | "epub"
   | "jobs"
   | "knowledge"

@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from medcore import __version__
@@ -42,7 +42,9 @@ from medcore.schemas.pubmed import (
     SearchFilters,
     SearchResponse,
 )
+from medcore.tools.biostats_engine import SAMPLE_SEPSIS_CSV, analyze_clinical_csv
 from medcore.tools.citation_formatter import CITATION_STYLES, format_bibliography
+from medcore.tools.document_exporter import export_conversation_to_docx, export_conversation_to_pptx
 from medcore.tools.exporters import articles_to_ris, conversation_to_markdown
 
 TOP_EPUB_JOURNALS_QUERY = (
@@ -114,6 +116,11 @@ class CitationFormatRequest(BaseModel):
     query: str = Field(default="", description="Optional clinical query when identifiers are not given")
     style: str = Field(default="vancouver", description="vancouver | ama | gbt7714 | apa | bibtex | ris")
     limit: int = Field(default=10, ge=1, le=30)
+
+
+class BiostatsAnalyzeRequest(BaseModel):
+    csv_text: str = Field(..., min_length=10, description="Clinical cohort CSV content with header row")
+    group_col: str | None = Field(default=None, description="Optional binary grouping column name")
 
 
 class SearchRequest(BaseModel):
@@ -938,6 +945,63 @@ def create_app() -> FastAPI:
             "items": formatted,
             "combined_text": combined_text,
         }
+
+    # =========================================================================
+    # Clinical Biostatistics Lab & Word (.docx) / PowerPoint (.pptx) Exports
+    # =========================================================================
+
+    @application.get("/v1/biostats/sample")
+    async def get_biostats_sample() -> dict[str, str]:
+        return {
+            "name": "ICU 脓毒症休克早期去甲肾上腺素队列示例 (n=24)",
+            "group_col": "group",
+            "csv_text": SAMPLE_SEPSIS_CSV.strip(),
+        }
+
+    @application.post("/v1/biostats/analyze")
+    async def run_biostats_analysis(req: BiostatsAnalyzeRequest) -> dict[str, Any]:
+        try:
+            return analyze_clinical_csv(csv_text=req.csv_text, group_col=req.group_col)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/v1/conversations/{conversation_id}/export/docx")
+    async def export_conversation_docx(
+        conversation_id: str,
+        style: str = Query(default="vancouver"),
+        token: str | None = Query(default=None),
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> Response:
+        resolved_user = user or (workspace.get_user_by_token(token) if token else None)
+        uid = resolved_user.id if resolved_user else "guest"
+        detail = workspace.get_conversation(conversation_id, user_id=uid)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        payload = export_conversation_to_docx(detail, citation_style=style)
+        return Response(
+            content=payload,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="medcore-{conversation_id}.docx"'},
+        )
+
+    @application.get("/v1/conversations/{conversation_id}/export/pptx")
+    async def export_conversation_pptx(
+        conversation_id: str,
+        style: str = Query(default="vancouver"),
+        token: str | None = Query(default=None),
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> Response:
+        resolved_user = user or (workspace.get_user_by_token(token) if token else None)
+        uid = resolved_user.id if resolved_user else "guest"
+        detail = workspace.get_conversation(conversation_id, user_id=uid)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        payload = export_conversation_to_pptx(detail, citation_style=style)
+        return Response(
+            content=payload,
+            media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            headers={"Content-Disposition": f'attachment; filename="medcore-{conversation_id}.pptx"'},
+        )
 
     return application
 
