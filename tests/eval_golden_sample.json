@@ -1,0 +1,28 @@
+[
+  {
+    "id": "eval_001",
+    "query": "2022年后脓毒症休克去甲肾上腺素最新RCT或指南",
+    "expected_filters": {
+      "year_gte": 2022,
+      "evidence_levels": ["guideline", "rct"]
+    },
+    "must_hit_keywords": ["septic shock", "norepinephrine"],
+    "notes": "验证中文医学术语转英文/MeSH、年份与证据等级过滤"
+  },
+  {
+    "id": "eval_002",
+    "query": "创伤失血性休克早期使用氨甲环酸对死亡率的影响",
+    "expected_filters": {},
+    "must_hit_keywords": ["tranexamic acid", "hemorrhagic shock"],
+    "notes": "验证创伤急诊核心用药精准召回与高证据等级置顶"
+  },
+  {
+    "id": "eval_003",
+    "query": "急性呼吸窘迫综合征 ARDS 肺保护性机械通气指南",
+    "expected_filters": {
+      "evidence_levels": ["guideline"]
+    },
+    "must_hit_keywords": ["ARDS", "mechanical ventilation"],
+    "notes": "验证中英文缩写混合查询及指南优先"
+  }
+]
