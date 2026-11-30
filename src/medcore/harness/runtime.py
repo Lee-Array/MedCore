@@ -9,9 +9,11 @@ from typing import Any
 import httpx
 
 from medcore.core.context_manager import ContextManager
+from medcore.core.pii_guard import sanitize_clinical_pii
 from medcore.db.workspace_store import MemoryRecord, WorkspaceStore
 from medcore.harness.registry import PluginRegistry, SkillLoader
 from medcore.harness.types import HarnessEvent, RunRequest, SkillInfo, ToolResult
+from medcore.knowledge.store import LocalKnowledgeStore
 from medcore.retrieval.service import RetrievalService
 from medcore.schemas.pubmed import EvidenceLevel, RetrievedHit, SearchResponse
 
@@ -145,14 +147,20 @@ class MedCoreHarness:
         plugins: PluginRegistry,
         skills: SkillLoader,
         context_manager: ContextManager | None = None,
+        knowledge: LocalKnowledgeStore | None = None,
     ) -> None:
         self.retrieval = retrieval
         self.workspace = workspace
         self.plugins = plugins
         self.skills = skills
         self.context = context_manager or ContextManager(retrieval.settings)
+        self.knowledge = knowledge
 
     async def run(self, req: RunRequest) -> AsyncIterator[HarnessEvent]:
+        # 0. Patient PII/PHI Guardrail Hook (redact sensitive fields before any external LLM/API call)
+        pii_res = sanitize_clinical_pii(req.query)
+        safe_query = pii_res.sanitized_text
+
         # 1. Load or create user-scoped conversation + history
         existing_detail = (
             self.workspace.get_conversation(req.conversation_id, user_id=req.user_id)
@@ -166,41 +174,78 @@ class MedCoreHarness:
             conv_title = existing_detail.conversation.title
         else:
             created = self.workspace.create_conversation(
-                title=req.query,
+                title=safe_query,
                 user_id=req.user_id,
                 module="literature_qa",
             )
             conv_id = created.id
             conv_title = created.title
 
-        # 2. Load per-user long-term memories & auto-capture explicit preferences
+        # Track Grok-style trace & skills for durable persistence in workspace_store
+        persisted_trace: list[dict[str, Any]] = []
+        persisted_skills: list[dict[str, Any]] = []
+
+        if pii_res.total_redacted > 0:
+            pii_msg = pii_res.summary()
+            persisted_trace.append(
+                {
+                    "id": "think-pii_guard",
+                    "kind": "thinking",
+                    "title": "隐私脱敏保护",
+                    "detail": pii_msg,
+                    "status": "ok",
+                }
+            )
+            yield HarnessEvent(event="thinking", data={"step": "pii_guard", "message": pii_msg})
+
+        # 2. Load per-user long-term memories & auto-capture preferences (regex + optional LLM)
         memories = self.workspace.list_memories(user_id=req.user_id, limit=20)
         if req.user_id != "guest":
-            for cat, mem_text in self.context.extract_memory_candidates(req.query):
+            regex_candidates = [
+                (cat, mem_text, cat == "specialty")
+                for cat, mem_text in self.context.extract_memory_candidates(safe_query)
+            ]
+            llm_candidates = (
+                await self.context.extract_memories_with_llm(safe_query, memories)
+                if not regex_candidates
+                else []
+            )
+            for cat, mem_text, supersede in [*regex_candidates, *llm_candidates]:
                 saved_mem = self.workspace.add_memory(
                     user_id=req.user_id,
                     content=mem_text,
                     category=cat,
-                    source="auto",
+                    source="llm_auto" if llm_candidates else "auto",
+                    supersede_same_category=supersede,
                 )
                 if all(m.id != saved_mem.id for m in memories):
                     memories.insert(0, saved_mem)
+                    mem_summary = f"已记住你的长期偏好：{saved_mem.content}"
+                    persisted_trace.append(
+                        {
+                            "id": f"tool-memory.save-{saved_mem.id}",
+                            "kind": "tool",
+                            "title": "memory.save",
+                            "detail": mem_summary,
+                            "status": "ok",
+                        }
+                    )
                     yield HarnessEvent(
                         event="tool_call",
                         data={
                             "tool": "memory.save",
                             "plugin_id": "memory",
                             "status": "ok",
-                            "summary": f"已记住你的长期偏好：{saved_mem.content}",
+                            "summary": mem_summary,
                         },
                     )
 
-        self.workspace.add_message(conversation_id=conv_id, role="user", content=req.query)
+        self.workspace.add_message(conversation_id=conv_id, role="user", content=safe_query)
         yield HarnessEvent(event="conversation", data={"conversation_id": conv_id, "title": conv_title})
 
         # 3. Short-term multi-turn coreference resolution
         resolved_query, was_rewritten = await self.context.resolve_standalone_query(
-            query=req.query,
+            query=safe_query,
             history=prior_messages,
             memories=memories,
         )
@@ -214,6 +259,15 @@ class MedCoreHarness:
             },
         )
         if was_rewritten:
+            persisted_trace.append(
+                {
+                    "id": "think-context_rewrite",
+                    "kind": "thinking",
+                    "title": "上下文推理",
+                    "detail": f"结合前序对话将追问补全为：{resolved_query}",
+                    "status": "ok",
+                }
+            )
             yield HarnessEvent(
                 event="thinking",
                 data={"step": "context_rewrite", "message": f"结合前序对话将追问补全为：{resolved_query}"},
@@ -222,25 +276,65 @@ class MedCoreHarness:
         # 4. Progressive Skill matching (Markdown clinical SOPs)
         matched_skills = self.skills.match_skills(req.query, allowed_skills=req.enabled_skills)
         for sk in matched_skills:
-            yield HarnessEvent(
-                event="skill_loaded",
-                data={
-                    "skill_id": sk.id,
-                    "name": sk.name,
-                    "description": sk.description,
-                    "tags": sk.tags,
-                },
+            sk_payload = {
+                "skill_id": sk.id,
+                "name": sk.name,
+                "description": sk.description,
+                "tags": sk.tags,
+            }
+            persisted_skills.append(sk_payload)
+            persisted_trace.append(
+                {
+                    "id": f"skill-{sk.id}",
+                    "kind": "skill",
+                    "title": f"已加载 Skill：{sk.name}",
+                    "detail": sk.description,
+                    "status": "ok",
+                }
             )
+            yield HarnessEvent(event="skill_loaded", data=sk_payload)
 
         tool_results: list[ToolResult] = []
         runtime_ctx: dict[str, Any] = {
             "retrieval": self.retrieval,
             "workspace": self.workspace,
+            "knowledge_store": self.knowledge,
             "user_id": req.user_id,
             "top_k": req.top_k,
             "filters": req.filters,
             "live_backfill": req.live_backfill,
         }
+
+        # 4b. Private / Department Guideline Chunk RAG (if documents uploaded)
+        if self.knowledge is not None and self.plugins.is_plugin_enabled("local_knowledge", req.enabled_plugins):
+            kb_res = await self.plugins.invoke(
+                "local_knowledge.search",
+                arguments={"query": resolved_query, "top_k": 4},
+                context=runtime_ctx,
+            )
+            if kb_res.status == "ok" and kb_res.summary:
+                tool_results.append(kb_res)
+                persisted_trace.append(
+                    {
+                        "id": f"tool-{kb_res.tool}",
+                        "kind": "tool",
+                        "title": kb_res.tool,
+                        "detail": kb_res.summary,
+                        "status": "ok",
+                        "duration_ms": kb_res.duration_ms,
+                    }
+                )
+                yield HarnessEvent(
+                    event="tool_call",
+                    data={
+                        "tool": kb_res.tool,
+                        "plugin_id": kb_res.plugin_id,
+                        "status": "ok",
+                        "summary": kb_res.summary,
+                        "duration_ms": kb_res.duration_ms,
+                    },
+                )
+                yield HarnessEvent(event="tool_result", data=kb_res.model_dump(mode="json"))
 
         # 5. Deterministic clinical calculator plugin execution (zero arithmetic hallucination)
         if self.plugins.is_plugin_enabled("clinical_calculator", req.enabled_plugins):
@@ -251,6 +345,16 @@ class MedCoreHarness:
             )
             if calc_res.status == "ok" and calc_res.summary:
                 tool_results.append(calc_res)
+                persisted_trace.append(
+                    {
+                        "id": f"tool-{calc_res.tool}",
+                        "kind": "tool",
+                        "title": calc_res.tool,
+                        "detail": calc_res.summary,
+                        "status": "ok",
+                        "duration_ms": calc_res.duration_ms,
+                    }
+                )
                 yield HarnessEvent(
                     event="tool_call",
                     data={
@@ -263,6 +367,44 @@ class MedCoreHarness:
                     },
                 )
                 yield HarnessEvent(event="tool_result", data=calc_res.model_dump(mode="json"))
+
+        # 5b. Autonomous LLM Function-Calling Planning for external medical/MCP tools
+        # (ClinicalTrials.gov, OpenFDA, and dynamically mounted MCP tools)
+        settings = self.retrieval.settings
+        if settings.has_llm:
+            external_tools = [
+                t
+                for t in self.plugins.list_active_tools(req.enabled_plugins)
+                if t.plugin_id not in ("pubmed_evidence", "clinical_calculator", "memory", "local_knowledge")
+            ]
+            if external_tools:
+                planned_calls = await self._plan_external_tool_calls(
+                    query=resolved_query,
+                    tools=[t.to_openai_tool() for t in external_tools],
+                )
+                for call_name, call_args in planned_calls[:3]:
+                    yield HarnessEvent(
+                        event="tool_call",
+                        data={
+                            "tool": call_name,
+                            "status": "running",
+                            "summary": f"自主调用外部工具：{call_name}",
+                            "input": call_args,
+                        },
+                    )
+                    ext_res = await self.plugins.invoke(call_name, arguments=call_args, context=runtime_ctx)
+                    tool_results.append(ext_res)
+                    persisted_trace.append(
+                        {
+                            "id": f"tool-{ext_res.tool}",
+                            "kind": "tool",
+                            "title": ext_res.tool,
+                            "detail": ext_res.summary,
+                            "status": "error" if ext_res.status == "error" else "ok",
+                            "duration_ms": ext_res.duration_ms,
+                        }
+                    )
+                    yield HarnessEvent(event="tool_result", data=ext_res.model_dump(mode="json"))
 
         # 6. Precision Evidence Retrieval via registered PubMed plugin
         search_res: SearchResponse | None = None
@@ -295,6 +437,16 @@ class MedCoreHarness:
                 return
 
             tool_results.append(retrieval_res)
+            persisted_trace.append(
+                {
+                    "id": f"tool-{retrieval_res.tool}",
+                    "kind": "tool",
+                    "title": retrieval_res.tool,
+                    "detail": retrieval_res.summary,
+                    "status": "ok",
+                    "duration_ms": retrieval_res.duration_ms,
+                }
+            )
             yield HarnessEvent(
                 event="tool_result",
                 data={
@@ -337,7 +489,22 @@ class MedCoreHarness:
             )
             yield HarnessEvent(event="status", data={"stage": "generating", "message": status_msg})
             try:
-                history_window = self.context.compact_history(prior_messages)
+                history_window, did_compact = await self.context.compact_history_with_summary(prior_messages)
+                if did_compact:
+                    compact_msg = "前序对话较长，已自动压缩早期临床要点以保持上下文精准度"
+                    persisted_trace.append(
+                        {
+                            "id": "think-context_compaction",
+                            "kind": "thinking",
+                            "title": "上下文压缩",
+                            "detail": compact_msg,
+                            "status": "ok",
+                        }
+                    )
+                    yield HarnessEvent(
+                        event="thinking",
+                        data={"step": "context_compaction", "message": compact_msg},
+                    )
                 async for chunk in self._stream_llm_synthesis(
                     query=req.query,
                     hits=hits,
@@ -391,6 +558,8 @@ class MedCoreHarness:
             citations=hits_dicts,
             verification=verification_dict,
             synthesis_mode=synthesis_mode,
+            trace=persisted_trace,
+            loaded_skills=persisted_skills,
         )
 
         yield HarnessEvent(event="verified", data={**verification_dict, "synthesis_mode": synthesis_mode})
@@ -420,8 +589,22 @@ class MedCoreHarness:
             parts = [f"### Skill: {s.name}\n{s.instructions}" for s in matched_skills]
             skill_block = "【已激活临床 Skill SOP（请严格遵循其结构与临床要点）】\n" + "\n\n".join(parts)
 
-        calc_lines = [tr.summary for tr in tool_results if tr.plugin_id == "clinical_calculator" and tr.summary]
-        tool_block = ("\n\n【临床工具计算结果】\n" + "\n".join(f"- {x}" for x in calc_lines)) if calc_lines else ""
+        extra_tool_blocks: list[str] = []
+        for tr in tool_results:
+            if tr.plugin_id == "pubmed_evidence" or tr.status != "ok":
+                continue
+            if tr.plugin_id == "clinical_calculator" and tr.summary:
+                extra_tool_blocks.append(f"- [临床计算] {tr.summary}")
+            elif tr.data:
+                snippet = json.dumps(tr.data, ensure_ascii=False)[:1400]
+                extra_tool_blocks.append(f"- [{tr.tool}] {tr.summary}\n  数据详情：{snippet}")
+            elif tr.summary:
+                extra_tool_blocks.append(f"- [{tr.tool}] {tr.summary}")
+        tool_block = (
+            ("\n\n【临床插件与外部工具结果】\n" + "\n".join(extra_tool_blocks))
+            if extra_tool_blocks
+            else ""
+        )
 
         system_sections = [CLINICAL_SYSTEM_PROMPT]
         if skill_block:
@@ -462,3 +645,50 @@ class MedCoreHarness:
                             yield str(delta)
                     except (ValueError, KeyError, IndexError):
                         continue
+
+    async def _plan_external_tool_calls(
+        self,
+        query: str,
+        tools: list[dict[str, Any]],
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Ask the LLM whether any external medical/MCP tools should be invoked for this query."""
+        settings = self.retrieval.settings
+        url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {settings.llm_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": settings.llm_model,
+            "temperature": 0.0,
+            "tools": tools,
+            "tool_choice": "auto",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是医学 Agent 工具路由规划器。PubMed 循证文献检索会由主流程自动执行。"
+                        "仅当用户问题明确涉及在研临床试验/NCT号、药品官方说明书/黑框警告/禁忌证、"
+                        "或外部 MCP 专有知识库时，才调用对应工具；普通疾病问答无需额外调用。"
+                    ),
+                },
+                {"role": "user", "content": query},
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                msg = resp.json()["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls") or []
+            planned: list[tuple[str, dict[str, Any]]] = []
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "").strip()
+                raw_args = fn.get("arguments") or "{}"
+                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                if name:
+                    planned.append((name, args))
+            return planned
+        except Exception:
+            return []

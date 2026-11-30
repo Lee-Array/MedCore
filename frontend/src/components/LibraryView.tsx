@@ -15,7 +15,15 @@ import {
   JOURNAL_TIER_LABEL,
   type PubMedArticle,
 } from "@/lib/types";
-import { fetchArticles, ingestPubMed } from "@/lib/api";
+import { fetchArticles, ingestMultiSource } from "@/lib/api";
+
+const PUBLIC_SOURCES = [
+  { id: "pubmed", label: "PubMed" },
+  { id: "europepmc", label: "Europe PMC" },
+  { id: "openalex", label: "OpenAlex" },
+  { id: "clinicaltrials", label: "ClinicalTrials.gov" },
+  { id: "medrxiv", label: "medRxiv" },
+];
 
 interface LibraryViewProps {
   bookmarkedPmids: Set<string>;
@@ -36,8 +44,20 @@ export function LibraryView({
   const [evidenceLevel, setEvidenceLevel] = useState<string>("");
   const [keyword, setKeyword] = useState("");
   const [ingestTerm, setIngestTerm] = useState("");
+  const [selectedSources, setSelectedSources] = useState<string[]>([
+    "pubmed",
+    "europepmc",
+    "openalex",
+    "clinicaltrials",
+  ]);
   const [ingesting, setIngesting] = useState(false);
   const [ingestNotice, setIngestNotice] = useState("");
+
+  const toggleSource = (id: string) => {
+    setSelectedSources((prev) =>
+      prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id]
+    );
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -60,13 +80,20 @@ export function LibraryView({
 
   const handleIngest = async () => {
     const term = ingestTerm.trim();
-    if (!term || ingesting) return;
+    if (!term || ingesting || selectedSources.length === 0) return;
     setIngesting(true);
     setIngestNotice("");
     try {
-      const res = await ingestPubMed(term, 25, "2020/01/01");
+      const res = await ingestMultiSource({
+        query: term,
+        sources: selectedSources,
+        per_source_limit: 12,
+      });
+      const detail = Object.entries(res.per_source_fetched)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(" · ");
       setIngestNotice(
-        `已成功抓取并入库 ${res.ingested_count} 篇 PubMed 文献（总库 ${res.corpus_size} 篇）`
+        `多源汇聚去重入库 ${res.deduped_ingested} 篇（${detail}），当前总库 ${res.corpus_size} 篇`
       );
       setIngestTerm("");
       onCorpusChanged();
@@ -109,12 +136,32 @@ export function LibraryView({
               />
               <button
                 onClick={() => void handleIngest()}
-                disabled={ingesting || !ingestTerm.trim()}
+                disabled={ingesting || !ingestTerm.trim() || selectedSources.length === 0}
                 className="inline-flex items-center gap-1.5 rounded-full bg-scira-espresso px-4 py-1.5 text-xs font-medium text-white transition hover:bg-scira-espressoHover disabled:opacity-50"
               >
                 {ingesting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                抓取入库 (25篇)
+                多源并发抓取入库
               </button>
+            </div>
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-scira-muted">数据源：</span>
+              {PUBLIC_SOURCES.map((src) => {
+                const active = selectedSources.includes(src.id);
+                return (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => toggleSource(src.id)}
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                      active
+                        ? "bg-scira-ink text-white dark:bg-white dark:text-scira-ink"
+                        : "bg-scira-sidebar text-scira-muted hover:text-scira-ink dark:bg-white/[0.06] dark:text-stone-400"
+                    }`}
+                  >
+                    {src.label}
+                  </button>
+                );
+              })}
             </div>
             {ingestNotice && (
               <p className="mt-2 text-xs text-scira-espresso dark:text-amber-300">{ingestNotice}</p>

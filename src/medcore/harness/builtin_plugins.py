@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from medcore.harness.external_plugins import register_external_medical_plugins
 from medcore.harness.registry import PluginRegistry, SkillLoader
 from medcore.harness.types import PluginInfo, ToolResult, ToolSpec
 from medcore.retrieval.service import RetrievalService
@@ -103,6 +104,38 @@ def _clinical_calc_egfr_handler(args: dict[str, Any], _ctx: dict[str, Any]) -> T
         summary=res["summary"],
         input=res["input"],
         data=res["result"],
+    )
+
+
+def _local_knowledge_search_handler(args: dict[str, Any], ctx: dict[str, Any]) -> ToolResult:
+    kb = ctx.get("knowledge_store")
+    if kb is None:
+        return ToolResult(
+            tool="local_knowledge.search",
+            plugin_id="local_knowledge",
+            status="skipped",
+            summary="",
+        )
+    query = str(args.get("query", "")).strip()
+    user_id = str(ctx.get("user_id", "guest"))
+    top_k = int(args.get("top_k", 4))
+    hits = kb.search_chunks(query=query, user_id=user_id, top_k=top_k)
+    if not hits:
+        return ToolResult(
+            tool="local_knowledge.search",
+            plugin_id="local_knowledge",
+            status="skipped",
+            summary="",
+            data={"chunks": []},
+        )
+    titles = list(dict.fromkeys(h.doc_title for h in hits))[:3]
+    return ToolResult(
+        tool="local_knowledge.search",
+        plugin_id="local_knowledge",
+        status="ok",
+        summary=f"命中 {len(hits)} 条私有/科室指南片段（来源：{'、'.join(titles)}）",
+        input={"query": query, "top_k": top_k},
+        data={"chunks": [h.model_dump(mode="json") for h in hits]},
     )
 
 
@@ -226,6 +259,37 @@ def build_default_registry() -> PluginRegistry:
             tools=[],
         )
     )
+
+    registry.register_plugin(
+        PluginInfo(
+            id="local_knowledge",
+            name="私有与科室指南知识库 (Chunk RAG)",
+            version="1.0.0",
+            description="检索医生上传或科室共享的中文指南、院内 SOP 与诊疗常规切片，与 PubMed 联合出证。",
+            category="retrieval",
+            source="builtin",
+            enabled=True,
+            tools=[
+                ToolSpec(
+                    name="local_knowledge.search",
+                    plugin_id="local_knowledge",
+                    title="检索私有/科室指南切片",
+                    description="检索当前用户私有或科室共享的临床指南与 SOP 文档切片。",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "top_k": {"type": "integer", "default": 4},
+                        },
+                        "required": ["query"],
+                    },
+                )
+            ],
+        ),
+        handlers={"local_knowledge.search": _local_knowledge_search_handler},
+    )
+
+    register_external_medical_plugins(registry)
 
     return registry
 

@@ -187,7 +187,68 @@ export interface ChatMessage {
   contextMeta?: AgentContextMeta | null;
   toolCalls?: AgentToolCall[];
   loadedSkills?: AgentLoadedSkill[];
+  loaded_skills?: AgentLoadedSkill[];
   trace?: AgentTraceItem[];
+}
+
+export interface ScheduledJobRecord {
+  id: string;
+  user_id: string;
+  name: string;
+  job_type: "epub_radar" | "topic_digest" | string;
+  topic: string;
+  interval_minutes: number;
+  enabled: boolean;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+  last_status?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface JobRunRecord {
+  id: string;
+  job_id: string;
+  user_id: string;
+  status: string;
+  summary: string;
+  report_markdown: string;
+  item_count: number;
+  started_at: string;
+  finished_at: string;
+}
+
+export interface MCPServerConfig {
+  name: string;
+  transport: string;
+  url: string;
+  enabled: boolean;
+  source: string;
+  status: string;
+  tool_count: number;
+  error: string;
+}
+
+export interface KnowledgeDocRecord {
+  id: string;
+  user_id: string;
+  scope: "user" | "team" | string;
+  title: string;
+  filename: string;
+  source_type: string;
+  chunk_count: number;
+  char_count: number;
+  created_at: string;
+}
+
+export interface BotResponse {
+  conversation_id: string;
+  query: string;
+  answer_markdown: string;
+  card_markdown: string;
+  citations_count: number;
+  pmids: string[];
+  workbench_url: string;
 }
 
 export interface ConversationDetail {
@@ -223,7 +284,15 @@ export interface HealthStatus {
   skill_count?: number;
 }
 
-export type ActiveModule = "qa" | "library" | "epub" | "bookmarks" | "memory";
+export type ActiveModule =
+  | "qa"
+  | "library"
+  | "citations"
+  | "epub"
+  | "jobs"
+  | "knowledge"
+  | "bookmarks"
+  | "memory";
 
 export const EVIDENCE_LABEL_MAP: Record<EvidenceLevel, { label: string; badge: string }> = {
   guideline: { label: "临床指南", badge: "bg-emerald-50 text-emerald-700 border-emerald-200" },

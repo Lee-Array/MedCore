@@ -27,9 +27,10 @@ class JournalTier(StrEnum):
 
 
 class PubMedArticle(BaseModel):
-    """Normalized PubMed article record stored in MedCore."""
+    """Normalized biomedical article/trial record stored in MedCore."""
 
     pmid: str
+    pmcid: str | None = None
     doi: str | None = None
     title: str
     abstract: str = ""
@@ -46,7 +47,8 @@ class PubMedArticle(BaseModel):
     journal_tier: JournalTier = JournalTier.STANDARD
     is_retracted: bool = False
     is_animal_only: bool = False
-    source: str = "pubmed"  # pubmed | epub_ahead
+    citation_count: int = 0
+    source: str = "pubmed"  # pubmed | epub_ahead | europepmc | openalex | clinicaltrials | medrxiv
     raw_url: str = ""
 
     def embedding_text(self) -> str:

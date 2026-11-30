@@ -33,6 +33,7 @@ class SQLitePubMedStore(PubMedStore):
                 """
                 CREATE TABLE IF NOT EXISTS pubmed_articles (
                     pmid            TEXT PRIMARY KEY,
+                    pmcid           TEXT,
                     doi             TEXT,
                     title           TEXT NOT NULL,
                     abstract        TEXT NOT NULL DEFAULT '',
@@ -49,6 +50,7 @@ class SQLitePubMedStore(PubMedStore):
                     journal_tier    TEXT NOT NULL DEFAULT 'standard',
                     is_retracted    INTEGER NOT NULL DEFAULT 0,
                     is_animal_only  INTEGER NOT NULL DEFAULT 0,
+                    citation_count  INTEGER NOT NULL DEFAULT 0,
                     source          TEXT NOT NULL DEFAULT 'pubmed',
                     raw_url         TEXT NOT NULL DEFAULT '',
                     embedding_blob  BLOB,
@@ -84,6 +86,11 @@ class SQLitePubMedStore(PubMedStore):
                         (animal, tier, row["pmid"]),
                     )
 
+            if "pmcid" not in cols:
+                conn.execute("ALTER TABLE pubmed_articles ADD COLUMN pmcid TEXT")
+            if "citation_count" not in cols:
+                conn.execute("ALTER TABLE pubmed_articles ADD COLUMN citation_count INTEGER NOT NULL DEFAULT 0")
+
     def upsert_articles(
         self,
         articles: list[PubMedArticle],
@@ -107,20 +114,21 @@ class SQLitePubMedStore(PubMedStore):
                 conn.execute(
                     """
                     INSERT INTO pubmed_articles (
-                        pmid, doi, title, abstract, journal, journal_iso,
+                        pmid, pmcid, doi, title, abstract, journal, journal_iso,
                         pub_year, pub_date, authors_json, pub_types_json,
                         mesh_terms_json, keywords_json, language,
                         evidence_level, journal_tier, is_retracted, is_animal_only,
-                        source, raw_url, embedding_blob, embedding_dim
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        citation_count, source, raw_url, embedding_blob, embedding_dim
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(pmid) DO UPDATE SET
-                        doi = excluded.doi,
+                        pmcid = COALESCE(excluded.pmcid, pubmed_articles.pmcid),
+                        doi = COALESCE(excluded.doi, pubmed_articles.doi),
                         title = excluded.title,
-                        abstract = excluded.abstract,
+                        abstract = CASE WHEN length(excluded.abstract) >= length(pubmed_articles.abstract) THEN excluded.abstract ELSE pubmed_articles.abstract END,
                         journal = excluded.journal,
                         journal_iso = excluded.journal_iso,
-                        pub_year = excluded.pub_year,
-                        pub_date = excluded.pub_date,
+                        pub_year = COALESCE(excluded.pub_year, pubmed_articles.pub_year),
+                        pub_date = COALESCE(excluded.pub_date, pubmed_articles.pub_date),
                         authors_json = excluded.authors_json,
                         pub_types_json = excluded.pub_types_json,
                         mesh_terms_json = excluded.mesh_terms_json,
@@ -130,6 +138,7 @@ class SQLitePubMedStore(PubMedStore):
                         journal_tier = excluded.journal_tier,
                         is_retracted = excluded.is_retracted,
                         is_animal_only = excluded.is_animal_only,
+                        citation_count = MAX(excluded.citation_count, pubmed_articles.citation_count),
                         source = excluded.source,
                         raw_url = excluded.raw_url,
                         embedding_blob = COALESCE(excluded.embedding_blob, pubmed_articles.embedding_blob),
@@ -140,6 +149,7 @@ class SQLitePubMedStore(PubMedStore):
                     """,
                     (
                         art.pmid,
+                        art.pmcid,
                         art.doi,
                         art.title,
                         art.abstract,
@@ -156,6 +166,7 @@ class SQLitePubMedStore(PubMedStore):
                         art.journal_tier.value,
                         1 if art.is_retracted else 0,
                         1 if art.is_animal_only else 0,
+                        art.citation_count,
                         art.source,
                         art.raw_url,
                         emb_blob,
@@ -370,8 +381,10 @@ class SQLitePubMedStore(PubMedStore):
 
     @staticmethod
     def _row_to_article(row: sqlite3.Row) -> PubMedArticle:
+        keys = row.keys()
         return PubMedArticle(
             pmid=row["pmid"],
+            pmcid=row["pmcid"] if "pmcid" in keys else None,
             doi=row["doi"],
             title=row["title"],
             abstract=row["abstract"],
@@ -388,6 +401,7 @@ class SQLitePubMedStore(PubMedStore):
             journal_tier=JournalTier(row["journal_tier"]),
             is_retracted=bool(row["is_retracted"]),
             is_animal_only=bool(row["is_animal_only"]),
+            citation_count=int(row["citation_count"]) if "citation_count" in keys and row["citation_count"] is not None else 0,
             source=row["source"],
             raw_url=row["raw_url"],
         )

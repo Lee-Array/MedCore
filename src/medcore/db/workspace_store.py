@@ -34,7 +34,9 @@ class MemoryRecord(BaseModel):
     user_id: str
     category: str = "preference"  # specialty | preference | clinical_focus | fact
     content: str
-    source: str = "explicit"  # explicit | auto
+    source: str = "explicit"  # explicit | auto | llm_auto
+    scope: str = "user"  # user | team
+    status: str = "active"  # active | superseded
     created_at: str
     updated_at: str
 
@@ -58,6 +60,8 @@ class ChatMessageRecord(BaseModel):
     citations: list[dict[str, Any]] = Field(default_factory=list)
     verification: dict[str, Any] | None = None
     synthesis_mode: str | None = None
+    trace: list[dict[str, Any]] = Field(default_factory=list)
+    loaded_skills: list[dict[str, Any]] = Field(default_factory=list)
     created_at: str
 
 
@@ -72,6 +76,33 @@ class BookmarkRecord(BaseModel):
     note: str = ""
     tags: list[str] = Field(default_factory=list)
     saved_at: str
+
+
+class ScheduledJobRecord(BaseModel):
+    id: str
+    user_id: str
+    name: str
+    job_type: str = "epub_radar"  # epub_radar | topic_digest
+    topic: str
+    interval_minutes: int = 1440  # default daily
+    enabled: bool = True
+    last_run_at: str | None = None
+    next_run_at: str | None = None
+    last_status: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class JobRunRecord(BaseModel):
+    id: str
+    job_id: str
+    user_id: str
+    status: str = "ok"  # ok | error
+    summary: str = ""
+    report_markdown: str = ""
+    item_count: int = 0
+    started_at: str
+    finished_at: str
 
 
 class WorkspaceStore:
@@ -165,6 +196,37 @@ class WorkspaceStore:
                     saved_at   TEXT NOT NULL,
                     PRIMARY KEY (user_id, pmid)
                 );
+
+                CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                    id               TEXT PRIMARY KEY,
+                    user_id          TEXT NOT NULL DEFAULT 'guest',
+                    name             TEXT NOT NULL,
+                    job_type         TEXT NOT NULL DEFAULT 'epub_radar',
+                    topic            TEXT NOT NULL,
+                    interval_minutes INTEGER NOT NULL DEFAULT 1440,
+                    enabled          INTEGER NOT NULL DEFAULT 1,
+                    last_run_at      TEXT,
+                    next_run_at      TEXT,
+                    last_status      TEXT,
+                    created_at       TEXT NOT NULL,
+                    updated_at       TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_jobs_user ON scheduled_jobs (user_id, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS job_runs (
+                    id              TEXT PRIMARY KEY,
+                    job_id          TEXT NOT NULL REFERENCES scheduled_jobs(id) ON DELETE CASCADE,
+                    user_id         TEXT NOT NULL,
+                    status          TEXT NOT NULL DEFAULT 'ok',
+                    summary         TEXT NOT NULL DEFAULT '',
+                    report_markdown TEXT NOT NULL DEFAULT '',
+                    item_count      INTEGER NOT NULL DEFAULT 0,
+                    started_at      TEXT NOT NULL,
+                    finished_at     TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_job_runs_job ON job_runs (job_id, finished_at DESC);
                 """
             )
             # Seamless migration from single-user schema if upgrading an existing DB
@@ -174,6 +236,20 @@ class WorkspaceStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations (user_id, updated_at DESC)"
             )
+
+            # Seamless migration for message trace & skills persistence
+            msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "trace_json" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN trace_json TEXT NOT NULL DEFAULT '[]'")
+            if "skills_json" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN skills_json TEXT NOT NULL DEFAULT '[]'")
+
+            # Seamless migration for memory scope & status (conflict resolution)
+            mem_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_memories)").fetchall()}
+            if "scope" not in mem_cols:
+                conn.execute("ALTER TABLE user_memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'user'")
+            if "status" not in mem_cols:
+                conn.execute("ALTER TABLE user_memories ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
 
             # Migrate legacy saved_articles table if present
             legacy = conn.execute(
@@ -374,13 +450,15 @@ class WorkspaceStore:
         content: str,
         category: str = "preference",
         source: str = "explicit",
+        scope: str = "user",
+        supersede_same_category: bool = False,
     ) -> MemoryRecord:
         clean = content.strip()
         now = self._now_iso()
         with self._connect() as conn:
-            # Deduplicate identical memory for same user
+            # Deduplicate identical active memory for same user
             existing = conn.execute(
-                "SELECT * FROM user_memories WHERE user_id = ? AND LOWER(content) = LOWER(?)",
+                "SELECT * FROM user_memories WHERE user_id = ? AND status = 'active' AND LOWER(content) = LOWER(?)",
                 (user_id, clean),
             ).fetchone()
             if existing:
@@ -391,16 +469,27 @@ class WorkspaceStore:
                     category=existing["category"],
                     content=existing["content"],
                     source=existing["source"],
+                    scope=existing["scope"],
+                    status=existing["status"],
                     created_at=existing["created_at"],
                     updated_at=now,
+                )
+            if supersede_same_category:
+                conn.execute(
+                    """
+                    UPDATE user_memories
+                    SET status = 'superseded', updated_at = ?
+                    WHERE user_id = ? AND category = ? AND scope = ? AND status = 'active'
+                    """,
+                    (now, user_id, category, scope),
                 )
             mem_id = f"mem_{uuid.uuid4().hex[:10]}"
             conn.execute(
                 """
-                INSERT INTO user_memories (id, user_id, category, content, source, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO user_memories (id, user_id, category, content, source, scope, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
                 """,
-                (mem_id, user_id, category, clean, source, now, now),
+                (mem_id, user_id, category, clean, source, scope, now, now),
             )
         return MemoryRecord(
             id=mem_id,
@@ -408,16 +497,33 @@ class WorkspaceStore:
             category=category,
             content=clean,
             source=source,
+            scope=scope,
+            status="active",
             created_at=now,
             updated_at=now,
         )
 
-    def list_memories(self, user_id: str, limit: int = 50) -> list[MemoryRecord]:
+    def list_memories(
+        self,
+        user_id: str,
+        limit: int = 50,
+        include_superseded: bool = False,
+    ) -> list[MemoryRecord]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM user_memories WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?",
-                (user_id, limit),
-            ).fetchall()
+            if include_superseded:
+                rows = conn.execute(
+                    "SELECT * FROM user_memories WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?",
+                    (user_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM user_memories
+                    WHERE (user_id = ? OR scope = 'team') AND status = 'active'
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (user_id, limit),
+                ).fetchall()
         return [
             MemoryRecord(
                 id=r["id"],
@@ -425,6 +531,8 @@ class WorkspaceStore:
                 category=r["category"],
                 content=r["content"],
                 source=r["source"],
+                scope=r["scope"],
+                status=r["status"],
                 created_at=r["created_at"],
                 updated_at=r["updated_at"],
             )
@@ -520,6 +628,8 @@ class WorkspaceStore:
                 citations=json.loads(r["citations_json"]) if r["citations_json"] else [],
                 verification=json.loads(r["verification_json"]) if r["verification_json"] else None,
                 synthesis_mode=r["synthesis_mode"],
+                trace=json.loads(r["trace_json"]) if r["trace_json"] else [],
+                loaded_skills=json.loads(r["skills_json"]) if r["skills_json"] else [],
                 created_at=r["created_at"],
             )
             for r in m_rows
@@ -552,6 +662,8 @@ class WorkspaceStore:
         citations: list[dict[str, Any]] | None = None,
         verification: dict[str, Any] | None = None,
         synthesis_mode: str | None = None,
+        trace: list[dict[str, Any]] | None = None,
+        loaded_skills: list[dict[str, Any]] | None = None,
     ) -> ChatMessageRecord:
         msg_id = uuid.uuid4().hex[:12]
         now = self._now_iso()
@@ -560,8 +672,9 @@ class WorkspaceStore:
                 """
                 INSERT INTO messages (
                     id, conversation_id, role, content, plan_json,
-                    citations_json, verification_json, synthesis_mode, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    citations_json, verification_json, synthesis_mode,
+                    trace_json, skills_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     msg_id,
@@ -572,6 +685,8 @@ class WorkspaceStore:
                     json.dumps(citations or [], ensure_ascii=False),
                     json.dumps(verification, ensure_ascii=False) if verification is not None else None,
                     synthesis_mode,
+                    json.dumps(trace or [], ensure_ascii=False),
+                    json.dumps(loaded_skills or [], ensure_ascii=False),
                     now,
                 ),
             )
@@ -588,6 +703,8 @@ class WorkspaceStore:
             citations=citations or [],
             verification=verification,
             synthesis_mode=synthesis_mode,
+            trace=trace or [],
+            loaded_skills=loaded_skills or [],
             created_at=now,
         )
 
@@ -639,6 +756,174 @@ class WorkspaceStore:
                 note=r["note"],
                 tags=json.loads(r["tags_json"]) if r["tags_json"] else [],
                 saved_at=r["saved_at"],
+            )
+            for r in rows
+        ]
+
+    # =========================================================================
+    # Scheduled & Async Automation Jobs (Phase 2)
+    # =========================================================================
+
+    @staticmethod
+    def _row_to_job(r: sqlite3.Row) -> ScheduledJobRecord:
+        return ScheduledJobRecord(
+            id=r["id"],
+            user_id=r["user_id"],
+            name=r["name"],
+            job_type=r["job_type"],
+            topic=r["topic"],
+            interval_minutes=int(r["interval_minutes"]),
+            enabled=bool(r["enabled"]),
+            last_run_at=r["last_run_at"],
+            next_run_at=r["next_run_at"],
+            last_status=r["last_status"],
+            created_at=r["created_at"],
+            updated_at=r["updated_at"],
+        )
+
+    def create_job(
+        self,
+        user_id: str,
+        name: str,
+        topic: str,
+        job_type: str = "epub_radar",
+        interval_minutes: int = 1440,
+    ) -> ScheduledJobRecord:
+        job_id = f"job_{uuid.uuid4().hex[:10]}"
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now = now_dt.isoformat()
+        next_run = (now_dt + dt.timedelta(minutes=max(5, interval_minutes))).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scheduled_jobs (
+                    id, user_id, name, job_type, topic, interval_minutes,
+                    enabled, last_run_at, next_run_at, last_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, ?, NULL, ?, ?)
+                """,
+                (job_id, user_id, name.strip(), job_type, topic.strip(), max(5, interval_minutes), next_run, now, now),
+            )
+            row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_job(row)
+
+    def list_jobs(self, user_id: str = "guest") -> list[ScheduledJobRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE user_id = ? ORDER BY updated_at DESC",
+                (user_id,),
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def get_job(self, job_id: str, user_id: str | None = None) -> ScheduledJobRecord | None:
+        with self._connect() as conn:
+            if user_id is None:
+                row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM scheduled_jobs WHERE id = ? AND user_id = ?",
+                    (job_id, user_id),
+                ).fetchone()
+        return self._row_to_job(row) if row else None
+
+    def set_job_enabled(self, job_id: str, user_id: str, enabled: bool) -> ScheduledJobRecord | None:
+        now = self._now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE scheduled_jobs SET enabled = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (1 if enabled else 0, now, job_id, user_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_job(row)
+
+    def delete_job(self, job_id: str, user_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM scheduled_jobs WHERE id = ? AND user_id = ?",
+                (job_id, user_id),
+            )
+            return cur.rowcount > 0
+
+    def list_due_jobs(self) -> list[ScheduledJobRecord]:
+        now = self._now_iso()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM scheduled_jobs
+                WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)
+                ORDER BY next_run_at ASC
+                """,
+                (now,),
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def record_job_run(
+        self,
+        job_id: str,
+        user_id: str,
+        status: str,
+        summary: str,
+        report_markdown: str,
+        item_count: int,
+        started_at: str,
+        interval_minutes: int,
+    ) -> JobRunRecord:
+        run_id = f"run_{uuid.uuid4().hex[:10]}"
+        finished_dt = dt.datetime.now(dt.timezone.utc)
+        finished_at = finished_dt.isoformat()
+        next_run = (finished_dt + dt.timedelta(minutes=max(5, interval_minutes))).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO job_runs (
+                    id, job_id, user_id, status, summary, report_markdown,
+                    item_count, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, job_id, user_id, status, summary, report_markdown, item_count, started_at, finished_at),
+            )
+            conn.execute(
+                """
+                UPDATE scheduled_jobs
+                SET last_run_at = ?, next_run_at = ?, last_status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (finished_at, next_run, status, finished_at, job_id),
+            )
+        return JobRunRecord(
+            id=run_id,
+            job_id=job_id,
+            user_id=user_id,
+            status=status,
+            summary=summary,
+            report_markdown=report_markdown,
+            item_count=item_count,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+
+    def list_job_runs(self, job_id: str, user_id: str, limit: int = 20) -> list[JobRunRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM job_runs
+                WHERE job_id = ? AND user_id = ?
+                ORDER BY finished_at DESC LIMIT ?
+                """,
+                (job_id, user_id, limit),
+            ).fetchall()
+        return [
+            JobRunRecord(
+                id=r["id"],
+                job_id=r["job_id"],
+                user_id=r["user_id"],
+                status=r["status"],
+                summary=r["summary"],
+                report_markdown=r["report_markdown"],
+                item_count=int(r["item_count"]),
+                started_at=r["started_at"],
+                finished_at=r["finished_at"],
             )
             for r in rows
         ]

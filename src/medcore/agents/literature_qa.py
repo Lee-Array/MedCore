@@ -8,6 +8,7 @@ from medcore.harness.builtin_plugins import build_default_registry, build_defaul
 from medcore.harness.registry import PluginRegistry, SkillLoader
 from medcore.harness.runtime import MedCoreHarness
 from medcore.harness.types import RunRequest
+from medcore.knowledge.store import LocalKnowledgeStore
 from medcore.retrieval.service import RetrievalService
 from medcore.schemas.pubmed import SearchFilters
 
@@ -25,16 +26,19 @@ class LiteratureQAAgent:
         workspace: WorkspaceStore,
         plugins: PluginRegistry | None = None,
         skills: SkillLoader | None = None,
+        knowledge: LocalKnowledgeStore | None = None,
     ) -> None:
         self._retrieval = retrieval
         self._workspace = workspace
         self.plugins = plugins or build_default_registry()
         self.skills = skills or build_default_skill_loader()
+        self.knowledge = knowledge
         self.harness = MedCoreHarness(
             retrieval=retrieval,
             workspace=workspace,
             plugins=self.plugins,
             skills=self.skills,
+            knowledge=self.knowledge,
         )
 
     async def stream_answer(

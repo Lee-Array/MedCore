@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import base64
+import json
+from contextlib import asynccontextmanager
+from typing import Any
+
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, StreamingResponse
@@ -7,16 +12,29 @@ from pydantic import BaseModel, Field
 
 from medcore import __version__
 from medcore.agents.literature_qa import LiteratureQAAgent
+from medcore.channels.bot_adapter import BotChannelAdapter, BotResponse
+from medcore.channels.mcp_server import MedCoreMCPServer
 from medcore.db.workspace_store import (
     BookmarkRecord,
     ConversationDetail,
     ConversationSummary,
+    JobRunRecord,
     MemoryRecord,
+    ScheduledJobRecord,
     UserAdminSummary,
     UserRecord,
     WorkspaceStore,
 )
+from medcore.harness.mcp_bridge import MCPServerConfig, build_default_mcp_bridge
 from medcore.harness.types import PluginInfo
+from medcore.jobs.scheduler import JobScheduler
+from medcore.knowledge.store import (
+    KnowledgeChunkHit,
+    KnowledgeDocRecord,
+    LocalKnowledgeStore,
+    extract_text_from_upload,
+)
+from medcore.ingestion.multi_source import SUPPORTED_SOURCES, MultiSourceIngestor
 from medcore.retrieval.service import create_retrieval_service
 from medcore.schemas.pubmed import (
     CitationCheckResult,
@@ -24,6 +42,7 @@ from medcore.schemas.pubmed import (
     SearchFilters,
     SearchResponse,
 )
+from medcore.tools.citation_formatter import CITATION_STYLES, format_bibliography
 from medcore.tools.exporters import articles_to_ris, conversation_to_markdown
 
 TOP_EPUB_JOURNALS_QUERY = (
@@ -78,6 +97,25 @@ class IngestResponse(BaseModel):
     pmids: list[str]
 
 
+class MultiSourceIngestRequest(BaseModel):
+    query: str = Field(..., min_length=2, description="English clinical/biomedical search query")
+    sources: list[str] = Field(
+        default_factory=lambda: list(SUPPORTED_SOURCES),
+        description="Subset of pubmed, europepmc, openalex, clinicaltrials, medrxiv",
+    )
+    per_source_limit: int = Field(default=15, ge=1, le=50)
+
+
+class CitationFormatRequest(BaseModel):
+    identifiers: list[str] = Field(
+        default_factory=list,
+        description="PMIDs or DOIs (one per item); if empty, uses `query` to find matching articles",
+    )
+    query: str = Field(default="", description="Optional clinical query when identifiers are not given")
+    style: str = Field(default="vancouver", description="vancouver | ama | gbt7714 | apa | bibtex | ris")
+    limit: int = Field(default=10, ge=1, le=30)
+
+
 class SearchRequest(BaseModel):
     query: str = Field(..., description="Clinician query in Chinese or English")
     top_k: int = Field(default=10, ge=1, le=50)
@@ -103,6 +141,29 @@ class ChatStreamRequest(BaseModel):
 
 class ToggleEnabledRequest(BaseModel):
     enabled: bool
+
+
+class CreateJobRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    topic: str = Field(..., min_length=1, max_length=200)
+    job_type: str = Field(default="epub_radar")  # epub_radar | topic_digest
+    interval_minutes: int = Field(default=1440, ge=5, le=43200)
+
+
+class IngestKnowledgeRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    content: str = ""
+    filename: str = ""
+    content_base64: str = ""
+    scope: str = Field(default="user")  # user | team
+
+
+class BotAskRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    user_id: str = "bot_user"
+    conversation_id: str | None = None
+    top_k: int = Field(default=6, ge=1, le=15)
+    live_backfill: bool = True
 
 
 class ArticleListResponse(BaseModel):
@@ -140,10 +201,30 @@ def _extract_bearer(authorization: str | None) -> str | None:
 
 
 def create_app() -> FastAPI:
+    service = create_retrieval_service()
+    workspace_db_path = service.settings.sqlite_path.with_name("medcore_workspace.db")
+    workspace = WorkspaceStore(workspace_db_path)
+    knowledge = LocalKnowledgeStore(workspace_db_path)
+    qa_agent = LiteratureQAAgent(retrieval=service, workspace=workspace, knowledge=knowledge)
+    mcp_bridge = build_default_mcp_bridge()
+    scheduler = JobScheduler(workspace=workspace, retrieval=service)
+    bot_adapter = BotChannelAdapter(harness=qa_agent.harness)
+    mcp_server = MedCoreMCPServer(retrieval=service, plugins=qa_agent.plugins, knowledge=knowledge)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await mcp_bridge.sync_into_registry(qa_agent.plugins)
+        scheduler.start()
+        try:
+            yield
+        finally:
+            await scheduler.stop()
+
     application = FastAPI(
         title="MedCore Clinical Workbench API",
         version=__version__,
         description="Multi-user ToC clinical evidence retrieval, memory-aware QA agent, and Epub monitoring API.",
+        lifespan=lifespan,
     )
 
     application.add_middleware(
@@ -159,17 +240,17 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    service = create_retrieval_service()
-    workspace_db_path = service.settings.sqlite_path.with_name("medcore_workspace.db")
-    workspace = WorkspaceStore(workspace_db_path)
-    qa_agent = LiteratureQAAgent(retrieval=service, workspace=workspace)
-
     application.state.retrieval = service
     application.state.workspace = workspace
     application.state.qa_agent = qa_agent
     application.state.harness = qa_agent.harness
     application.state.plugins = qa_agent.plugins
     application.state.skills = qa_agent.skills
+    application.state.mcp_bridge = mcp_bridge
+    application.state.scheduler = scheduler
+    application.state.knowledge = knowledge
+    application.state.bot_adapter = bot_adapter
+    application.state.mcp_server = mcp_server
 
     def get_optional_user(authorization: str | None = Header(default=None)) -> UserRecord | None:
         token = _extract_bearer(authorization)
@@ -374,6 +455,202 @@ def create_app() -> FastAPI:
     async def reload_skills() -> list[dict[str, object]]:
         return [s.to_public_dict() for s in qa_agent.skills.reload()]
 
+    @application.get("/v1/mcp/servers", response_model=list[MCPServerConfig])
+    async def list_mcp_servers() -> list[MCPServerConfig]:
+        return mcp_bridge.list_servers()
+
+    @application.post("/v1/mcp/reload", response_model=list[MCPServerConfig])
+    async def reload_mcp_servers() -> list[MCPServerConfig]:
+        mcp_bridge.load_configs()
+        return await mcp_bridge.sync_into_registry(qa_agent.plugins)
+
+    # =========================================================================
+    # Scheduled & Async Automation Jobs (Phase 2)
+    # =========================================================================
+
+    @application.get("/v1/jobs", response_model=list[ScheduledJobRecord])
+    async def list_jobs(
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> list[ScheduledJobRecord]:
+        uid = user.id if user else "guest"
+        return workspace.list_jobs(user_id=uid)
+
+    @application.post("/v1/jobs", response_model=ScheduledJobRecord)
+    async def create_job(
+        req: CreateJobRequest,
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> ScheduledJobRecord:
+        uid = user.id if user else "guest"
+        job_type = req.job_type if req.job_type in ("epub_radar", "topic_digest") else "epub_radar"
+        return workspace.create_job(
+            user_id=uid,
+            name=req.name,
+            topic=req.topic,
+            job_type=job_type,
+            interval_minutes=req.interval_minutes,
+        )
+
+    @application.patch("/v1/jobs/{job_id}", response_model=ScheduledJobRecord)
+    async def toggle_job(
+        job_id: str,
+        req: ToggleEnabledRequest,
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> ScheduledJobRecord:
+        uid = user.id if user else "guest"
+        updated = workspace.set_job_enabled(job_id=job_id, user_id=uid, enabled=req.enabled)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="定时任务不存在")
+        return updated
+
+    @application.delete("/v1/jobs/{job_id}")
+    async def delete_job(
+        job_id: str,
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> dict[str, bool]:
+        uid = user.id if user else "guest"
+        deleted = workspace.delete_job(job_id=job_id, user_id=uid)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="定时任务不存在")
+        return {"deleted": True}
+
+    @application.post("/v1/jobs/{job_id}/run", response_model=JobRunRecord)
+    async def run_job_now(
+        job_id: str,
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> JobRunRecord:
+        uid = user.id if user else "guest"
+        run = await scheduler.run_job_now(job_id=job_id, user_id=uid)
+        if run is None:
+            raise HTTPException(status_code=404, detail="定时任务不存在")
+        return run
+
+    @application.get("/v1/jobs/{job_id}/runs", response_model=list[JobRunRecord])
+    async def list_job_runs(
+        job_id: str,
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> list[JobRunRecord]:
+        uid = user.id if user else "guest"
+        return workspace.list_job_runs(job_id=job_id, user_id=uid)
+
+    # =========================================================================
+    # Phase 3: Private & Department Guideline Chunk RAG Knowledge Base
+    # =========================================================================
+
+    @application.get("/v1/knowledge/docs", response_model=list[KnowledgeDocRecord])
+    async def list_knowledge_docs(
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> list[KnowledgeDocRecord]:
+        uid = user.id if user else "guest"
+        return knowledge.list_documents(user_id=uid)
+
+    @application.post("/v1/knowledge/docs", response_model=KnowledgeDocRecord)
+    async def ingest_knowledge_doc(
+        req: IngestKnowledgeRequest,
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> KnowledgeDocRecord:
+        uid = user.id if user else "guest"
+        text = req.content.strip()
+        source_type = "markdown"
+        if req.content_base64:
+            try:
+                raw_bytes = base64.b64decode(req.content_base64)
+                text, source_type = extract_text_from_upload(req.filename or "upload.txt", raw_bytes)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"文件解析失败：{exc}") from exc
+        if not text:
+            raise HTTPException(status_code=400, detail="请提供指南正文或上传文档文件")
+        try:
+            return knowledge.ingest_document(
+                title=req.title,
+                content=text,
+                user_id=uid,
+                scope=req.scope,
+                filename=req.filename,
+                source_type=source_type,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.delete("/v1/knowledge/docs/{doc_id}")
+    async def delete_knowledge_doc(
+        doc_id: str,
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> dict[str, bool]:
+        uid = user.id if user else "guest"
+        deleted = knowledge.delete_document(doc_id=doc_id, user_id=uid)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="知识库文档不存在")
+        return {"deleted": True}
+
+    @application.get("/v1/knowledge/search", response_model=list[KnowledgeChunkHit])
+    async def search_knowledge_chunks(
+        q: str = Query(..., min_length=1),
+        top_k: int = Query(default=4, ge=1, le=20),
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> list[KnowledgeChunkHit]:
+        uid = user.id if user else "guest"
+        return knowledge.search_chunks(query=q, user_id=uid, top_k=top_k)
+
+    # =========================================================================
+    # Phase 3: Grok-Bot Channel Adapters (Generic / Feishu / Telegram) & MCP Server
+    # =========================================================================
+
+    @application.post("/v1/channels/bot/ask", response_model=BotResponse)
+    async def bot_ask(
+        req: BotAskRequest,
+        user: UserRecord | None = Depends(get_optional_user),
+    ) -> BotResponse:
+        uid = user.id if user else req.user_id
+        return await bot_adapter.handle_message(
+            text=req.text,
+            user_id=uid,
+            conversation_id=req.conversation_id,
+            top_k=req.top_k,
+            live_backfill=req.live_backfill,
+        )
+
+    @application.post("/v1/channels/feishu/webhook")
+    async def feishu_webhook(payload: dict[str, Any]) -> dict[str, Any]:
+        # Standard Feishu / Lark URL verification handshake
+        if payload.get("type") == "url_verification" or "challenge" in payload:
+            return {"challenge": payload.get("challenge", "")}
+        event = payload.get("event") or {}
+        message = event.get("message") or {}
+        raw_content = message.get("content") or ""
+        text = ""
+        if isinstance(raw_content, str) and raw_content.startswith("{"):
+            try:
+                text = str(json.loads(raw_content).get("text") or "")
+            except ValueError:
+                text = raw_content
+        else:
+            text = str(raw_content or payload.get("text") or "")
+        if not text.strip():
+            return {"ok": True, "ignored": True}
+        sender_id = str((event.get("sender") or {}).get("sender_id", {}).get("open_id") or "feishu_user")
+        bot_res = await bot_adapter.handle_message(text=text, user_id=f"feishu:{sender_id}")
+        return {"ok": True, "reply_markdown": bot_res.card_markdown, "conversation_id": bot_res.conversation_id}
+
+    @application.post("/v1/channels/telegram/webhook")
+    async def telegram_webhook(payload: dict[str, Any]) -> dict[str, Any]:
+        msg = payload.get("message") or payload.get("edited_message") or {}
+        text = str(msg.get("text") or "").strip()
+        if not text:
+            return {"ok": True, "ignored": True}
+        chat_id = str((msg.get("chat") or {}).get("id") or "tg_user")
+        bot_res = await bot_adapter.handle_message(text=text, user_id=f"tg:{chat_id}")
+        return {
+            "ok": True,
+            "method": "sendMessage",
+            "chat_id": chat_id,
+            "text": bot_res.card_markdown[:4000],
+            "parse_mode": "Markdown",
+        }
+
+    @application.post("/mcp")
+    async def medcore_mcp_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        return await mcp_server.handle_jsonrpc(payload)
+
     # =========================================================================
     # Multi-Turn, Memory-Aware SSE Clinical QA & User-Isolated Conversations
     # =========================================================================
@@ -540,6 +817,127 @@ def create_app() -> FastAPI:
             media_type="application/x-research-info-systems; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="medcore-citations.ris"'},
         )
+
+    # =========================================================================
+    # Multi-Source Public Data (Europe PMC, OpenAlex, ClinicalTrials, medRxiv)
+    # & Yila-Style Verified Medical Citation Generator
+    # =========================================================================
+
+    multi_ingestor = MultiSourceIngestor(retrieval=service)
+    application.state.multi_ingestor = multi_ingestor
+
+    @application.get("/v1/sources/status")
+    async def sources_status() -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        for src in ("pubmed", "epub_ahead", "europepmc", "openalex", "clinicaltrials", "medrxiv"):
+            _, cnt = service.store.list_articles(source=src, humans_only=False, limit=1, offset=0)
+            counts[src] = cnt
+        return {
+            "total": service.store.count_articles(),
+            "supported_sources": list(SUPPORTED_SOURCES),
+            "counts": counts,
+        }
+
+    @application.post("/v1/sources/ingest")
+    async def ingest_multi_source(req: MultiSourceIngestRequest) -> dict[str, Any]:
+        return await multi_ingestor.ingest(
+            query=req.query,
+            sources=req.sources,
+            per_source_limit=req.per_source_limit,
+        )
+
+    @application.get("/v1/articles/{pmid}/fulltext")
+    async def get_article_fulltext(pmid: str) -> dict[str, Any]:
+        found = service.store.get_by_pmids([pmid])
+        if not found:
+            raise HTTPException(status_code=404, detail="Article not found")
+        art = found[0]
+        pmcid = art.pmcid
+        if not pmcid:
+            # Try resolving PMCID via Europe PMC on the fly
+            try:
+                epmc_hits = await multi_ingestor.europepmc.search(query=f"EXT_ID:{pmid}", page_size=1)
+                if epmc_hits and epmc_hits[0].pmcid:
+                    pmcid = epmc_hits[0].pmcid
+                    art.pmcid = pmcid
+                    service.store.upsert_articles([art])
+            except Exception:
+                pmcid = None
+        if not pmcid:
+            return {
+                "pmid": pmid,
+                "pmcid": None,
+                "has_fulltext": False,
+                "sections": [],
+                "message": "该文献暂未收录于开放获取全文库 (PMC/Europe PMC)，当前展示结构化摘要。",
+            }
+        try:
+            sections = await multi_ingestor.europepmc.fetch_fulltext_sections(pmcid)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"拉取 Europe PMC 全文失败: {exc}") from exc
+        return {
+            "pmid": pmid,
+            "pmcid": pmcid,
+            "has_fulltext": len(sections) > 0,
+            "sections": sections,
+        }
+
+    @application.post("/v1/citations/format")
+    async def format_citations(req: CitationFormatRequest) -> dict[str, Any]:
+        style = req.style.strip().lower()
+        if style not in CITATION_STYLES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的引文格式 '{req.style}'，支持：{', '.join(CITATION_STYLES)}",
+            )
+
+        articles: list[PubMedArticle] = []
+        clean_ids = [i.strip() for i in req.identifiers if i.strip()]
+
+        if clean_ids:
+            # 1. Resolve from local DB first
+            local_found = service.store.get_by_pmids(clean_ids)
+            found_map = {a.pmid: a for a in local_found}
+            missing_pmids = [i for i in clean_ids if i not in found_map and i.isdigit()]
+            missing_dois = [i for i in clean_ids if i not in found_map and "/" in i]
+
+            # 2. Fetch missing numeric PMIDs live from PubMed
+            if missing_pmids:
+                try:
+                    fetched = await service.pubmed_client.efetch(missing_pmids)
+                    if fetched:
+                        await service.ingest_articles(fetched)
+                        for a in fetched:
+                            found_map[a.pmid] = a
+                except Exception:
+                    pass
+
+            # 3. Fetch missing DOIs live from Europe PMC
+            for doi in missing_dois[:10]:
+                try:
+                    epmc = await multi_ingestor.europepmc.search(query=f'DOI:"{doi}"', page_size=1)
+                    if epmc:
+                        await service.ingest_articles(epmc)
+                        found_map[doi] = epmc[0]
+                except Exception:
+                    pass
+
+            for ident in clean_ids:
+                if ident in found_map:
+                    articles.append(found_map[ident])
+        elif req.query.strip():
+            res = await service.search(query=req.query.strip(), top_k=req.limit, live_backfill=True)
+            articles = [h.article for h in res.hits]
+
+        formatted = format_bibliography(articles, style=style)
+        combined_text = "\n\n".join(item["formatted"] for item in formatted)
+        return {
+            "style": style,
+            "supported_styles": list(CITATION_STYLES),
+            "count": len(formatted),
+            "items": formatted,
+            "combined_text": combined_text,
+        }
 
     return application
 

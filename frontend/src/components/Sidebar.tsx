@@ -3,12 +3,15 @@
 import {
   BookOpen,
   Bookmark,
+  Bot,
   Brain,
+  Clock,
   LogOut,
   Moon,
   Newspaper,
   PanelLeft,
   Plus,
+  Quote,
   Search,
   Sparkles,
   Sun,
@@ -59,8 +62,11 @@ export function Sidebar({
     badge?: number;
   }[] = [
     { id: "qa", label: "循证检索", icon: Sparkles },
-    { id: "library", label: "指南与文献库", icon: BookOpen, badge: health?.corpus_size },
+    { id: "library", label: "多源文献库", icon: BookOpen, badge: health?.corpus_size },
+    { id: "citations", label: "引文生成器", icon: Quote },
     { id: "epub", label: "期刊前沿 Epub", icon: Newspaper, badge: health?.epub_count },
+    { id: "jobs", label: "定时任务", icon: Clock },
+    { id: "knowledge", label: "知识库 & Bot", icon: Bot },
     { id: "bookmarks", label: "个人收藏", icon: Bookmark, badge: health?.bookmark_count },
     { id: "memory", label: user?.role === "admin" ? "记忆与用户管理" : "个人记忆", icon: Brain, badge: health?.memory_count },
   ];

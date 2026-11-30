@@ -38,10 +38,13 @@ import { Sidebar } from "@/components/Sidebar";
 import { ChatWorkbench } from "@/components/ChatWorkbench";
 import { LibraryView } from "@/components/LibraryView";
 import { EpubRadarView } from "@/components/EpubRadarView";
+import { JobsView } from "@/components/JobsView";
+import { KnowledgeAndChannelsView } from "@/components/KnowledgeAndChannelsView";
 import { BookmarksView } from "@/components/BookmarksView";
 import { EvidenceDrawer } from "@/components/EvidenceDrawer";
 import { AuthModal } from "@/components/AuthModal";
 import { MemoryAndUsersView } from "@/components/MemoryAndUsersView";
+import { CitationGeneratorView } from "@/components/CitationGeneratorView";
 
 export default function MedCoreWorkbenchPage() {
   const [isDark, setIsDark] = useState(false);
@@ -100,7 +103,12 @@ export default function MedCoreWorkbenchPage() {
     setActiveConversationId(id);
     try {
       const detail = await fetchConversationDetail(id);
-      setMessages(detail.messages);
+      setMessages(
+        detail.messages.map((m) => ({
+          ...m,
+          loadedSkills: m.loadedSkills || m.loaded_skills || [],
+        }))
+      );
     } catch {
       // ignore
     }
@@ -429,12 +437,18 @@ export default function MedCoreWorkbenchPage() {
         />
       )}
 
+      {activeModule === "citations" && <CitationGeneratorView />}
+
       {activeModule === "epub" && (
         <EpubRadarView
           onSelectArticle={handleOpenArticle}
           onCorpusChanged={() => void refreshGlobalState()}
         />
       )}
+
+      {activeModule === "jobs" && <JobsView />}
+
+      {activeModule === "knowledge" && <KnowledgeAndChannelsView />}
 
       {activeModule === "bookmarks" && (
         <BookmarksView

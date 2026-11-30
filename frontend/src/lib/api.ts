@@ -2,15 +2,20 @@ import type {
   AgentContextMeta,
   AgentLoadedSkill,
   AgentToolCall,
+  BotResponse,
   CitationVerification,
   ConversationDetail,
   ConversationSummary,
   EnrichedBookmark,
   HealthStatus,
+  JobRunRecord,
+  KnowledgeDocRecord,
+  MCPServerConfig,
   MemoryRecord,
   PluginInfo,
   PubMedArticle,
   RetrievedHit,
+  ScheduledJobRecord,
   SearchFilters,
   SearchQueryPlan,
   SkillInfo,
@@ -181,6 +186,81 @@ export async function reloadSkills(): Promise<SkillInfo[]> {
   return jsonFetch<SkillInfo[]>("/v1/skills/reload", { method: "POST" });
 }
 
+export async function fetchMCPServers(): Promise<MCPServerConfig[]> {
+  return jsonFetch<MCPServerConfig[]>("/v1/mcp/servers");
+}
+
+export async function reloadMCPServers(): Promise<MCPServerConfig[]> {
+  return jsonFetch<MCPServerConfig[]>("/v1/mcp/reload", { method: "POST" });
+}
+
+// --- Scheduled & Async Jobs ---
+
+export async function fetchJobs(): Promise<ScheduledJobRecord[]> {
+  return jsonFetch<ScheduledJobRecord[]>("/v1/jobs");
+}
+
+export async function createJob(payload: {
+  name: string;
+  topic: string;
+  job_type: "epub_radar" | "topic_digest";
+  interval_minutes: number;
+}): Promise<ScheduledJobRecord> {
+  return jsonFetch<ScheduledJobRecord>("/v1/jobs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function toggleJob(jobId: string, enabled: boolean): Promise<ScheduledJobRecord> {
+  return jsonFetch<ScheduledJobRecord>(`/v1/jobs/${jobId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function deleteJob(jobId: string): Promise<void> {
+  await jsonFetch(`/v1/jobs/${jobId}`, { method: "DELETE" });
+}
+
+export async function runJobNow(jobId: string): Promise<JobRunRecord> {
+  return jsonFetch<JobRunRecord>(`/v1/jobs/${jobId}/run`, { method: "POST" });
+}
+
+export async function fetchJobRuns(jobId: string): Promise<JobRunRecord[]> {
+  return jsonFetch<JobRunRecord[]>(`/v1/jobs/${jobId}/runs`);
+}
+
+// --- Phase 3: Private Knowledge Base & Bot Channels ---
+
+export async function fetchKnowledgeDocs(): Promise<KnowledgeDocRecord[]> {
+  return jsonFetch<KnowledgeDocRecord[]>("/v1/knowledge/docs");
+}
+
+export async function ingestKnowledgeDoc(payload: {
+  title: string;
+  content?: string;
+  filename?: string;
+  content_base64?: string;
+  scope?: "user" | "team";
+}): Promise<KnowledgeDocRecord> {
+  return jsonFetch<KnowledgeDocRecord>("/v1/knowledge/docs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteKnowledgeDoc(docId: string): Promise<void> {
+  await jsonFetch(`/v1/knowledge/docs/${docId}`, { method: "DELETE" });
+}
+
+export async function askMedCoreBot(text: string): Promise<BotResponse> {
+  return jsonFetch<BotResponse>("/v1/channels/bot/ask", {
+    method: "POST",
+    body: JSON.stringify({ text, live_backfill: true }),
+  });
+}
+
 export async function fetchConversations(): Promise<ConversationSummary[]> {
   return jsonFetch<ConversationSummary[]>("/v1/conversations");
 }
@@ -266,6 +346,41 @@ export async function downloadRis(pmids: string[]): Promise<void> {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+export async function ingestMultiSource(payload: {
+  query: string;
+  sources: string[];
+  per_source_limit?: number;
+}): Promise<{
+  query: string;
+  per_source_fetched: Record<string, number>;
+  deduped_ingested: number;
+  corpus_size: number;
+  errors: Record<string, string>;
+}> {
+  return jsonFetch("/v1/sources/ingest", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function formatCitations(payload: {
+  identifiers?: string[];
+  query?: string;
+  style: string;
+  limit?: number;
+}): Promise<{
+  style: string;
+  supported_styles: string[];
+  count: number;
+  items: { pmid: string; doi: string; title: string; source: string; formatted: string }[];
+  combined_text: string;
+}> {
+  return jsonFetch("/v1/citations/format", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export function getConversationMarkdownUrl(conversationId: string): string {
